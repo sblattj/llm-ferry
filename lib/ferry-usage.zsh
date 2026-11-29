@@ -100,14 +100,14 @@ Commands:
                        ferry boot [--dry-run]
   expose <port>      [Client] Publish 127.0.0.1:<port> from the host, dialling only
                        outbound — for a laptop that cannot accept inbound at all
-                       ferry expose <port> [--as PUBLIC] [--host H] [--token T]
+                       ferry expose <port> [--as PUBLIC] [--host H] [--token -]
   expose-vnc         [Client] Publish this machine's VNC server (5900) through the host,
                        tagged so 'ferry serve-vnc' can show it in a browser
-                       ferry expose-vnc [--local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]
+                       ferry expose-vnc [--local PORT] [--as PUBLIC] [--host H] [--port P] [--token -]
   expose-tmux        [Client] Publish an sshd through the host so the host can tmux in:
                        the system one on 22 if Remote Login is on, else a no-sudo sshd of
                        its own that trusts only the host's ferry key
-                       ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]
+                       ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--token -]
   tmux-key           [Client] Trust another ssh key (a phone's Blink key) for expose-tmux's sshd
                        ferry tmux-key add <pubkey|file|-> [--name N] [--system] | list | revoke <name|fp|key>
   env                [Client] Emit shell exports so downloads route via the host proxy

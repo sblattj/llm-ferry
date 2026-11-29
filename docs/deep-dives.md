@@ -518,6 +518,8 @@ The relay accepts a public connection, parks the raw socket keyed by id, and sen
 
 **Security.** The token authenticates the client that *registers* — it says nothing about whoever connects to the published port afterward. Expose something with its own auth. Ferry's own ports (the endpoint, dashboard, share server, and friends) are refused as publish targets outright. Published ports bind `0.0.0.0` — the LAN — by default; pass `--bind 127.0.0.1` to `ferry relay` to keep an exposure local to the host only.
 
+**Carrying the token.** The human carries the token from the host (`ferry relay --token` prints it) to the client, so ferry keeps it off command lines. `ferry expose --token -` (and `expose-vnc`, `expose-tmux`) asks for it with terminal echo off, or reads the first line of stdin when that is a pipe; `--token-file PATH` reads a file. With no flag the client uses `FERRY_RELAY_TOKEN`, then `~/.config/ferry/relay-token`, which the client writes (0600) after the relay accepts a registration, and rewrites when an explicitly given token differs, so a rotated host token heals on the next good run. Inside ferry the token travels in the environment, never in a child's argv, because any local user can read argv with `ps`. `--token <value>` still works and prints a warning.
+
 ```bash
 ferry status    # lists every published port, its client, and when it started
 ferry down      # tears down the relay and everything published through it

@@ -158,8 +158,9 @@ cmd_relay() {
     echo "Log:            $RELAY_LOG"
     echo "================================================================="
     echo ">>> On the client, publish a local service through this host:"
-    echo "    ${C_GREEN}ferry expose <local-port> --as <public-port> --token $token${C_RESET}"
-    echo "    (the token is saved on the client after the first successful run)"
+    echo "    ${C_GREEN}ferry expose <local-port> --as <public-port> --token -${C_RESET}"
+    echo "    (paste the token at the hidden prompt; 'ferry relay --token' prints it here."
+    echo "     The client saves it after the first successful run.)"
     echo ""
     echo ">>> Whatever you expose keeps its OWN auth. The relay authenticates the"
     echo "    client that registers, never the visitors who reach the port."
@@ -515,6 +516,40 @@ _relay_bind_resolve() {
 
 # _relay_token_resolve <flag-value> — print the relay token: the flag, then the
 # environment, then whatever a previous run saved. Prints nothing if none is known.
+# _relay_token_from_arg <flag> <value> — the token a --token/--token-file flag
+# names, on stdout. `--token -` reads it with no echo from the terminal (or the
+# first line of a pipe), so the key never sits on a command line or in shell
+# history; `--token-file PATH` reads PATH's first line. rc 1 with the reason on
+# stderr when nothing usable came back.
+_relay_token_from_arg() {
+  local flag="$1" val="$2" t=""
+  if [[ "$flag" == "--token-file" ]]; then
+    if [[ ! -r "$val" ]]; then
+      print -u2 -- "Error: --token-file: cannot read '$val'"
+      return 1
+    fi
+    IFS= read -r t < "$val" || [[ -n "$t" ]] || true
+  elif [[ "$val" == "-" ]]; then
+    if [[ -t 0 ]]; then
+      print -u2 -n -- "Relay token (input hidden; on the host: ferry relay --token): "
+      IFS= read -rs t || true
+      print -u2 -- ""
+    else
+      IFS= read -r t || [[ -n "$t" ]] || true
+    fi
+  else
+    print -u2 -- "Note: a token typed on the command line lands in shell history and 'ps'."
+    print -u2 -- "      Prefer '--token -' (hidden prompt) or '--token-file PATH'."
+    t="$val"
+  fi
+  t="${t//[[:space:]]/}"
+  if [[ -z "$t" ]]; then
+    print -u2 -- "Error: $flag gave an empty token"
+    return 1
+  fi
+  print -r -- "$t"
+}
+
 _relay_token_resolve() {
   local t="$1"
   [[ -z "$t" ]] && t="${FERRY_RELAY_TOKEN:-}"
@@ -534,15 +569,22 @@ cmd_expose() {
       --as)    public_port="$2"; shift 2 ;;
       --host)  host="$2"; shift 2 ;;
       --port)  relay_port="$2"; shift 2 ;;
-      --token) token="$2"; shift 2 ;;
+      --token|--token-file)
+        if [[ $# -lt 2 ]]; then echo "Error: $1 needs a value ('--token -' prompts for it)"; exit 1; fi
+        token="$(_relay_token_from_arg "$1" "$2")" || exit 1
+        shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--token T]"
+        echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
         echo "  <local-port>  the port on THIS machine to publish (dialled as 127.0.0.1)"
         echo "  --as PUBLIC   the port it is served from on the host [default: same number]"
         echo "  --host H      the ferry host [default: the client profile's host]"
         echo "  --port P      the host's relay control port [default: $RELAY_PORT]"
-        echo "  --token T     the relay token ('ferry relay --token' on the host); saved to"
-        echo "                  ~/.config/ferry/relay-token after a first successful run"
+        echo "  --token -     ask for the relay token ('ferry relay --token' on the host) with no"
+        echo "                  echo, or read it from a pipe; saved to ~/.config/ferry/relay-token"
+        echo "                  after a successful run, so later runs need no flag"
+        echo "  --token-file PATH  read the token from PATH instead"
+        echo "  --token T     the token itself (discouraged: it lands in shell history and ps)"
+        echo "  FERRY_RELAY_TOKEN in the environment is used when no flag is given"
         echo "Runs in the foreground — Ctrl-C stops publishing."
         return 0 ;;
       -*) echo "Unknown option for 'ferry expose': $1"; exit 1 ;;
@@ -552,7 +594,7 @@ cmd_expose() {
   done
 
   if [[ -z "$local_port" ]]; then
-    echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--token T]"
+    echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
     exit 1
   fi
   public_port="${public_port:-$local_port}"
@@ -567,7 +609,7 @@ cmd_expose() {
   token="$(_relay_token_resolve "$token")"
   if [[ -z "$token" ]]; then
     echo "Error: no relay token. Run 'ferry relay --token' on the host, then:"
-    echo "       ferry expose $local_port --as $public_port --token <token>"
+    echo "       ferry expose $local_port --as $public_port --token -   (paste it at the hidden prompt)"
     exit 1
   fi
 
@@ -586,10 +628,13 @@ cmd_expose() {
   # leaving the control connection open and the host still publishing a port whose
   # client is gone. Interactive Ctrl-C signals the whole process group and papers
   # over that; anything supervising ferry by pid does not.
-  exec python3 - "$host" "$relay_port" "$local_port" "$public_port" "$token" "$RELAY_TOKEN_FILE" "$(hostname -s 2>/dev/null || echo client)" "${kind:-tcp}" "${expose_sshd:-}" "${expose_companion_pid:-}" <<'PYEOF'
+  # The token rides in the environment, not argv: argv is readable by every user
+  # through ps, the environment only by this user.
+  FERRY_EXPOSE_TOKEN="$token" exec python3 - "$host" "$relay_port" "$local_port" "$public_port" "-" "$RELAY_TOKEN_FILE" "$(hostname -s 2>/dev/null || echo client)" "${kind:-tcp}" "${expose_sshd:-}" "${expose_companion_pid:-}" <<'PYEOF'
 import atexit, json, os, signal, socket, sys, threading, time
 
 host, relay_port, local_port, public_port, token, token_file, label, kind, sshd_mode, companion = sys.argv[1:11]
+token = os.environ.pop("FERRY_EXPOSE_TOKEN", "") or token
 relay_port, local_port, public_port = int(relay_port), int(local_port), int(public_port)
 
 # A companion process (the no-sudo sshd of `ferry expose-tmux`) lives exactly as
@@ -732,8 +777,14 @@ if not resp.get("ok"):
 # Only now is the token known-good, so only now is it worth keeping.
 try:
     os.makedirs(os.path.dirname(token_file), exist_ok=True)
-    if not os.path.exists(token_file):
-        with open(token_file, "w") as f:
+    try:
+        with open(token_file) as f:
+            saved = f.read().strip()
+    except OSError:
+        saved = None
+    if saved != token:  # first run, or the host's token was rotated
+        fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write(token + "\n")
         os.chmod(token_file, 0o600)
 except OSError:
@@ -806,7 +857,7 @@ cmd_expose_vnc() {
     case "$1" in
       --local) local_port="$2"; shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose-vnc [--local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]"
+        echo "Usage: ferry expose-vnc [--local PORT] [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
         echo "  --local PORT  the VNC server on THIS machine [default: 5900]"
         echo "  (every other flag is passed to 'ferry expose'; see 'ferry expose --help')"
         echo "Runs in the foreground — Ctrl-C stops publishing."

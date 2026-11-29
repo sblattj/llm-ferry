@@ -284,13 +284,21 @@ class RelayTokenTest(LiveBase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn(ESC, r.stdout, "ANSI leaked into piped relay output")
 
-        line = [l for l in r.stdout.splitlines() if "ferry expose" in l and "--token" in l]
-        self.assertEqual(len(line), 1, r.stdout)
-        scraped = line[0].split("--token", 1)[1].strip()
         with open(os.path.join(self.home, ".config", "ferry", "relay-token")) as f:
             real = f.read().strip()
         self.assertTrue(real)
-        self.assertEqual(scraped, real, "the scraped token is not the token")
+        # Since v1.53.1 the banner's copy-paste line says `--token -` (paste at a
+        # hidden prompt) and never prints the token itself.
+        line = [l for l in r.stdout.splitlines() if "ferry expose" in l and "--token" in l]
+        self.assertEqual(len(line), 1, r.stdout)
+        self.assertEqual(line[0].split("--token", 1)[1].strip(), "-")
+        self.assertNotIn(real, r.stdout, "the relay banner printed the token")
+        # `ferry relay --token` is now the one site that prints it: piped, it is
+        # plain and scrapes to exactly the token.
+        t = self.run_ferry("relay", "--token")
+        self.assertEqual(t.returncode, 0, t.stdout + t.stderr)
+        self.assertNotIn(ESC, t.stdout, "ANSI leaked into piped 'ferry relay --token'")
+        self.assertEqual(t.stdout.strip(), real, "the scraped token is not the token")
 
 
 class ClientStatusTest(LiveBase):

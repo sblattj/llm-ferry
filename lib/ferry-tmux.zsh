@@ -71,10 +71,12 @@ _free_port() {
 # public key, asked of the relay with a token-authenticated {"op":"hostkey"}.
 # rc 0 key on stdout; rc 1 anything else, with the reason on stdout.
 _tmux_fetch_hostkey() {
-  python3 - "$1" "$2" "$3" <<'PYEOF'
-import json, socket, sys
+  # The token goes through the environment: argv is visible to every user via ps.
+  FERRY_HOSTKEY_TOKEN="$3" python3 - "$1" "$2" <<'PYEOF'
+import json, os, socket, sys
 
-host, port, token = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+host, port = sys.argv[1], int(sys.argv[2])
+token = os.environ.pop("FERRY_HOSTKEY_TOKEN", "")
 
 def read_line(sock, limit=8192):
     buf = bytearray()
@@ -118,7 +120,7 @@ if not resp.get("ok"):
     err = resp.get("error", "unknown reason")
     print(f"Error: the relay refused the hostkey request: {err}")
     if err == "bad token":
-        print("       Run 'ferry relay --token' on the host and pass --token <token>.")
+        print("       Run 'ferry relay --token' on the host, then pass --token - and paste it.")
     sys.exit(1)
 key = resp.get("pubkey")
 if (not isinstance(key, str) or "\n" in key or "\r" in key
@@ -207,16 +209,23 @@ cmd_expose_tmux() {
             if [[ $# -gt 0 ]]; then passthrough+=("$1"); shift; fi ;;
       --host)  host="$2"; passthrough+=("$1" "$2"); shift 2 ;;
       --port)  relay_port="$2"; passthrough+=("$1" "$2"); shift 2 ;;
-      --token) token="$2"; passthrough+=("$1" "$2"); shift 2 ;;
+      --token|--token-file)
+        # Read once, here: '--token -' consumes stdin, so it cannot be passed on
+        # to 'ferry expose' to be read again. The value travels in the environment.
+        if [[ $# -lt 2 ]]; then echo "Error: $1 needs a value ('--token -' prompts for it)"; exit 1; fi
+        token="$(_relay_token_from_arg "$1" "$2")" || exit 1
+        shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]"
+        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
         echo "  Default: use this machine's sshd on 22 if Remote Login is on, else run a no-sudo sshd"
         echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only: the host's ferry key, plus"
         echo "                 any key 'ferry tmux-key add' trusted here, e.g. a phone's)"
         echo "  --system-sshd  require the sshd on port 22 (needs Remote Login in System Settings)"
         echo "  --local PORT   publish the sshd already listening on PORT"
         echo "  --as PUBLIC    the port it is served from on the host [default: $TMUX_PORT]"
-        echo "  (--host/--port/--token and the rest go to 'ferry expose'; tmux must be installed)"
+        echo "  --token -      ask for the relay token with no echo (saved after the first good run;"
+        echo "                 --token-file PATH reads it from a file; see 'ferry expose --help')"
+        echo "  (--host/--port and the rest go to 'ferry expose'; tmux must be installed)"
         echo "The host then runs 'ferry tmux'. Runs in the foreground; Ctrl-C stops publishing."
         return 0 ;;
       *) passthrough+=("$1"); shift ;;
@@ -253,6 +262,9 @@ cmd_expose_tmux() {
     fi
   fi
 
+  # An explicit token reaches 'ferry expose' as FERRY_RELAY_TOKEN, which its
+  # resolver reads right after its own (absent) flag: same precedence, no argv.
+  [[ -n "$token" ]] && export FERRY_RELAY_TOKEN="$token"
   local kind="tmux" expose_sshd="" expose_companion_pid=""
   if [[ "$mode" != "user" ]]; then
     ssh_preflight "$local_port" || exit 1
@@ -270,7 +282,7 @@ cmd_expose_tmux() {
   token="$(_relay_token_resolve "$token")"
   if [[ -z "$token" ]]; then
     echo "Error: no relay token. Run 'ferry relay --token' on the host, then:"
-    echo "       ferry expose-tmux --token <token>"
+    echo "       ferry expose-tmux --token -   (paste it at the hidden prompt)"
     exit 1
   fi
   local REPLY_PORT="" REPLY_PID=""

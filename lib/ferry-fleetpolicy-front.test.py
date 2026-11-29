@@ -220,8 +220,16 @@ class TestRealRouter(unittest.TestCase):
         self.assertEqual(resp.choices[0].message.content, "hi")
 
     def test_mixed_group_never_returns_the_chinese_deployment(self):
-        # litellm retries a 403 when the group has other deployments, so a
-        # blocked pick lands on the US one; the Chinese answer is never served.
+        # The claim: a domestic group never SERVES the Chinese deployment's
+        # answer. It does not promise every call succeeds. litellm does not cool
+        # a deployment down after a 403 (router_utils/cooldown_handlers.py,
+        # _is_cooldown_required: only 401/404/408/429 and 5xx), so each retry is
+        # a fresh 50/50 pick and all 6 tries land on kimi with p = 1/64. The old
+        # assertion (every one of 12 calls returns US) therefore failed about
+        # 1 - (63/64)**12 = 17% of runs. A call either returns US or fails closed
+        # with the fleet-policy 403; across 40 calls at least one reaches US
+        # (miss chance (1/64)**40), which proves retries do route around a
+        # blocked pick.
         r = self.litellm.Router(model_list=[
             {"model_name": "domestic.mix", "litellm_params": {
                 "model": "openai/kimi-for-coding", "api_base": "https://api.kimi.com/coding",
@@ -230,11 +238,16 @@ class TestRealRouter(unittest.TestCase):
                 "model": "openai/gpt-5.5", "api_base": "https://api.openai.com/v1",
                 "api_key": "k", "mock_response": "US"}},
         ], num_retries=5)
-        got = set()
-        for _ in range(12):
-            got.add(self.call(r, "domestic.mix").choices[0].message.content)
-        self.assertEqual(got, {"US"})
-
+        got = []
+        for _ in range(40):
+            try:
+                got.append(self.call(r, "domestic.mix").choices[0].message.content)
+            except self.litellm.PermissionDeniedError as e:
+                self.assertIn("fleet policy", str(e))
+                got.append("BLOCKED")
+        self.assertNotIn("KIMI", got)
+        self.assertLessEqual(set(got), {"US", "BLOCKED"})
+        self.assertIn("US", got)
 
 if __name__ == "__main__":
     unittest.main()

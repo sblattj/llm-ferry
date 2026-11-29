@@ -414,6 +414,127 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(first, self.token(), "the token must be stable across runs")
 
 
+class RelayTokenInputTest(RelayTest):
+    """The token reaches `ferry expose` without being typed on a command line:
+    `--token -` (hidden prompt or a pipe) or `--token-file PATH`, and it never
+    shows up in the tunnel process's argv."""
+
+    def setUp(self):
+        super().setUp()
+        # The client gets its own HOME, so "saved after the first good run" is
+        # observed on the client side and not confused with the relay's own file.
+        self.client_home = tempfile.mkdtemp(prefix="ferry-relay-client-")
+        self.addCleanup(shutil.rmtree, self.client_home, ignore_errors=True)
+
+    def client_env(self):
+        e = self.env()
+        e["HOME"] = self.client_home
+        return e
+
+    def client_token_path(self):
+        return os.path.join(self.client_home, ".config", "ferry", "relay-token")
+
+    def expose_args(self, *token_args):
+        return ["zsh", FERRY, "expose", str(self.echo.port), "--as", str(self.public_port),
+                "--host", "127.0.0.1", "--port", str(self.relay_port), *token_args]
+
+    def popen_client(self, *token_args, stdin_text=None):
+        p = subprocess.Popen(self.expose_args(*token_args), env=self.client_env(),
+                             stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(p)
+        self.addCleanup(self.kill, p)
+        if stdin_text is not None:
+            p.stdin.write(stdin_text)
+            p.stdin.close()
+        return p
+
+    def wait_published(self):
+        end = time.time() + 15
+        while time.time() < end:
+            if str(self.public_port) in self.state():
+                return
+            time.sleep(0.15)
+        self.fail("the relay never listed the published port")
+
+    def argv_of(self, pid):
+        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                              capture_output=True, text=True).stdout
+
+    def test_token_dash_reads_a_pipe_publishes_and_saves_it_0600(self):
+        self.start_relay()
+        tok = self.token()
+        p = self.popen_client("--token", "-", stdin_text=tok + "\n")
+        self.wait_published()
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+        argv = self.argv_of(p.pid)
+        self.assertTrue(argv.strip(), "ps saw no process to check")
+        self.assertNotIn(tok, argv)
+        with open(self.client_token_path()) as f:
+            self.assertEqual(f.read().strip(), tok)
+        self.assertEqual(oct(os.stat(self.client_token_path()).st_mode)[-3:], "600")
+
+    def test_token_file_publishes_and_keeps_the_token_out_of_argv(self):
+        self.start_relay()
+        tok = self.token()
+        path = os.path.join(self.tmp, "tok")
+        with open(path, "w") as f:
+            f.write(tok + "\n")
+        p = self.popen_client("--token-file", path)
+        self.wait_published()
+        argv = self.argv_of(p.pid)
+        self.assertIn("python", argv)
+        self.assertNotIn(tok, argv)
+
+    def test_literal_token_still_works_but_is_flagged(self):
+        self.start_relay()
+        tok = self.token()
+        p = self.popen_client("--token", tok)
+        self.wait_published()
+        self.assertNotIn(tok, self.argv_of(p.pid))
+        p.terminate()
+        out, _ = p.communicate(timeout=10)
+        self.assertIn("Prefer '--token -'", out)
+
+    def test_a_rotated_token_replaces_the_stale_saved_one(self):
+        os.makedirs(os.path.dirname(self.client_token_path()))
+        with open(self.client_token_path(), "w") as f:
+            f.write("stale-token\n")
+        self.start_relay()
+        self.popen_client("--token", "-", stdin_text=self.token() + "\n")
+        self.wait_published()
+        end = time.time() + 5
+        while time.time() < end:
+            with open(self.client_token_path()) as f:
+                if f.read().strip() == self.token():
+                    break
+            time.sleep(0.1)
+        with open(self.client_token_path()) as f:
+            self.assertEqual(f.read().strip(), self.token())
+
+    def test_saved_token_needs_no_flag_next_time(self):
+        self.start_relay()
+        os.makedirs(os.path.dirname(self.client_token_path()))
+        with open(self.client_token_path(), "w") as f:
+            f.write(self.token() + "\n")
+        self.popen_client()
+        self.wait_published()
+
+    def test_empty_pipe_and_missing_file_are_refused(self):
+        r = subprocess.run(self.expose_args("--token", "-"), env=self.client_env(),
+                           input="", capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("empty token", r.stdout + r.stderr)
+        r = subprocess.run(self.expose_args("--token-file", "/nonexistent/tok"),
+                           env=self.client_env(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot read", r.stdout + r.stderr)
+        r = subprocess.run(self.expose_args("--token"), env=self.client_env(),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("needs a value", r.stdout + r.stderr)
+
+
 class ExposeVncTest(RelayTest):
     def start_expose_vnc(self, local):
         return self.ferry("expose-vnc", "--local", str(local), "--as", str(self.public_port),
@@ -732,6 +853,34 @@ class ExposeTmuxUserSshdTest(RelayTest):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("predates this feature", r.stdout)
         self.assertIn("ferry update", r.stdout)
+
+    def test_token_dash_through_expose_tmux_reads_stdin_once(self):
+        # '--token -' is read by expose-tmux itself (the hostkey fetch needs it
+        # before 'ferry expose' runs) and must still reach the registration.
+        self.start_relay()
+        tok = self.token()
+        p = subprocess.Popen(["zsh", FERRY, "expose-tmux", "--user-sshd", "--host", "127.0.0.1",
+                              "--port", str(self.relay_port), "--token", "-",
+                              "--as", str(self.public_port)],
+                             env=self.env(), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(p)
+        self.addCleanup(self.kill, p)
+        p.stdin.write(tok + "\n")
+        p.stdin.close()
+        self.wait_until(lambda: self.state().get(str(self.public_port), {}).get("sshd") == "user",
+                        "the relay to list the user-sshd entry")
+        pidfile = os.path.join(self.home, ".config", "ferry", "tmux-sshd", "sshd.pid")
+        self.wait_until(lambda: os.path.exists(pidfile), "the sshd pid file")
+        with open(pidfile) as f:
+            sshd_pid = int(f.read().strip())
+        self.addCleanup(lambda: self.alive(sshd_pid) and os.kill(sshd_pid, 9))
+        argv = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(p.pid)],
+                              capture_output=True, text=True).stdout
+        self.assertIn("python", argv)
+        self.assertNotIn(tok, argv)
+        ok = self.ssh(self.host_key(), self.public_port)
+        self.assertIn("FERRY-USER-SSHD-OK", ok.stdout, ok.stdout + ok.stderr)
 
     def test_a_wrong_token_prints_the_token_hint(self):
         self.start_relay()

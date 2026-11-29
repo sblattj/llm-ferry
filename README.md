@@ -201,6 +201,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.53.1: the relay token stays off the command line](docs/releases/v1.53.1.md)**: `ferry expose --token -` asks for the relay token with no echo, `--token-file` reads it from a file, and the token never reaches a child's argv.
 - **[v1.53.0: a phone reaches a laptop's tmux over ZeroTier](docs/releases/v1.53.0.md)**: `ferry tmux-key` trusts a phone's Blink key on a laptop, `ferry advertise` picks the address phones get, `ferry status` prints the paste-ready Blink line, and `ferry relay --bind` takes a list.
 - **[v1.52.0: every agentic coding CLI](docs/releases/v1.52.0.md)**: `ferry <client>` for 14 more coding CLIs (Pi, Gemini CLI, Aider, Goose, Crush, Copilot CLI, ...), each proven end to end against the real binary; `ferry agents` lists them; bootstrap, reset and cleanup drive the same registry.
 - **[v1.39.0 — per-device keys](docs/releases/v1.39.0.md)** — every client gets its own revocable key at bootstrap, with optional lane, requests-per-minute and monthly token limits; `ferry keys` manages them and the dash shows who spent what.
@@ -360,19 +361,19 @@ Every other feature pushes **host → client**. This is the missing direction: a
 
 ```bash
 ferry relay                                  # host: accept registrations, publish ports
-ferry expose 4290 --as 4290 --token <token>  # client: serve 127.0.0.1:4290 from the host
+ferry expose 4290 --as 4290 --token -  # client: serve 127.0.0.1:4290 from the host (paste the token at the hidden prompt)
 
-ferry expose-vnc --token <token>   # client: publish the screen (RFB preflight, kind: vnc)
+ferry expose-vnc --token -   # client: publish the screen (RFB preflight, kind: vnc)
 ferry serve-vnc --fetch            # host, once: download the pinned noVNC release
 ferry serve-vnc                    # host: browser VNC viewer + WebSocket bridge on 8099
 
-ferry expose-tmux --token <token>  # client: publish an sshd (system one if Remote Login is on, else a no-sudo one; kind: tmux)
+ferry expose-tmux --token -  # client: publish an sshd (system one if Remote Login is on, else a no-sudo one; kind: tmux)
 ferry tmux                         # host: ssh in through the relay and attach a tmux session
 ferry tmux --dir '~/code/foo'      # same, but a NEW session starts in that client directory (~ = the client's home)
 ferry tmux-key add ~/blink.pub     # client: also trust another key (a phone's Blink key); list / revoke undo it
 ```
 
-For `expose-tmux`, ssh is what authenticates and encrypts. Remote Login is no longer required: with it off (or with `--user-sshd`) the client runs its own no-sudo sshd on `127.0.0.1`, pubkey-only, trusting just the host's ferry key (`~/.config/ferry/tmux_ed25519`, made by `ferry relay` and fetched over the relay), and stops it with the tunnel; `--system-sshd` forces the system sshd on port 22. The token authenticates the client that *registers* — expose something with its own auth. Ferry's own ports are refused as publish targets outright. Published ports bind every interface by default; `--bind` takes a comma list of IPv4s, `lan` or `zerotier` (`--bind lan,zerotier`, or `--bind 127.0.0.1` to keep exposures host-local), remembers it for the next `ferry relay`, and `--bind default` forgets it. `ferry status` lists them, `ferry down` tears the relay down. How the bytes move, teardown semantics, and the VNC security model: [Deep dives](docs/deep-dives.md#reverse-expose--how-the-bytes-move).
+For `expose-tmux`, ssh is what authenticates and encrypts. Remote Login is no longer required: with it off (or with `--user-sshd`) the client runs its own no-sudo sshd on `127.0.0.1`, pubkey-only, trusting just the host's ferry key (`~/.config/ferry/tmux_ed25519`, made by `ferry relay` and fetched over the relay), and stops it with the tunnel; `--system-sshd` forces the system sshd on port 22. The token authenticates the client that *registers* — expose something with its own auth. Keep it off the command line: `--token -` asks for it with no echo (or reads it from a pipe, e.g. `pbpaste | ferry expose-tmux --token -`), `--token-file PATH` reads a file, and either way it is saved to `~/.config/ferry/relay-token` (0600) after the first successful run, so later runs need no flag at all. `--token <value>` still works but warns, since it lands in shell history; ferry never passes the token to a child process's argv, where `ps` would show it. Ferry's own ports are refused as publish targets outright. Published ports bind every interface by default; `--bind` takes a comma list of IPv4s, `lan` or `zerotier` (`--bind lan,zerotier`, or `--bind 127.0.0.1` to keep exposures host-local), remembers it for the next `ferry relay`, and `--bind default` forgets it. `ferry status` lists them, `ferry down` tears the relay down. How the bytes move, teardown semantics, and the VNC security model: [Deep dives](docs/deep-dives.md#reverse-expose--how-the-bytes-move).
 
 ### Phone or tablet over ZeroTier (Blink)
 
@@ -383,6 +384,9 @@ S-T: ZeroTier is a private network your devices join from anywhere, so the phone
 ```bash
 # host, once: hand phones the ZeroTier address (default: the LAN one)
 ferry advertise zerotier
+
+# client (the laptop): publish its sshd; first time only, paste the relay token at the hidden prompt
+ferry expose-tmux --token -          # later runs: plain `ferry expose-tmux` (the token is saved)
 
 # client (the laptop), once per phone key; no restart, it works on the next login
 ferry tmux-key add 'ssh-ed25519 AAAA... blink@iphone'   # paste the key from Blink: Settings > Keys > (key) > Copy Public Key

@@ -64,7 +64,9 @@ case "$COMMAND" in
   up)            cmd_up "$@" ;;
   down)          cmd_down "$@" ;;
   reload)        cmd_reload ;;
-  status)        cmd_status ;;
+  status)        cmd_status "$@" ;;
+  advertise)     cmd_advertise "$@" ;;
+  tmux-key)      cmd_tmux_key "$@" ;;
   share)         cmd_share ;;
   msg)           cmd_msg "$@" ;;
   log)           cmd_log ;;

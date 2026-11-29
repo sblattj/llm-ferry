@@ -564,7 +564,7 @@ The relay serves the public half to any caller with the token: a
 "ssh-ed25519 ..."}` (or `{"ok":false,"error":"bad token"}`). A client in
 user-sshd mode fetches it, then keeps its state in `~/.config/ferry/tmux-sshd/`
 (0700): a host key made once and reused, so the host's `known_hosts` stays valid;
-an `authorized_keys` holding exactly the fetched key, rewritten each run; and a
+an `authorized_keys` holding the fetched key plus any `ferry tmux-key` keys, rewritten each run; and a
 fresh `sshd_config`, `sshd.pid` and `sshd.log`. It runs `/usr/sbin/sshd -D` as the
 ordinary user on a free `127.0.0.1` port picked at runtime, waits for the `SSH-`
 greeting, and publishes that port with `"sshd": "user"` in the registration. A
@@ -591,7 +591,7 @@ first (`$HOME/homebrew/bin`, `$HOME/.homebrew/bin`, common on managed Macs witho
 rights), then `$HOME/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, MacPorts and Nix.
 When tmux is in none of them the client prints `ferry: tmux is not installed on this
 client` and exits 127, instead of a bare `command not found`. `<addr>` is `127.0.0.1`
-for a `0.0.0.0` bind, else the relay's bind address. `--print` shows the command
+when the relay listens on every interface or on loopback, else its first bind address. `--print` shows the command
 without running it; `--list` shows the published clients.
 
 `--dir PATH` appends `-c <PATH>` so a new session starts there; tmux ignores `-c` when
@@ -608,12 +608,57 @@ shell is decided by the client's sshd, and ssh encrypts the session end to end.
 The no-sudo sshd is narrow by construction: it listens on `127.0.0.1` only (the
 relay's data connections are the only way in), allows public-key auth only
 (password and keyboard-interactive off, no PAM), accepts only the host's ferry
-key and only as the user who ran it (`PermitRootLogin no`), and has TCP
+key (plus keys you added with `ferry tmux-key`) and only as the user who ran it (`PermitRootLogin no`), and has TCP
 forwarding, X11 forwarding and tunnels off. `StrictModes no` is set because the
 authorized keys live under the user's own config directory rather than a
 sshd-owned path. Anyone on the host's LAN can reach the published port
 (`--bind 127.0.0.1` on `ferry relay` keeps it host-local) but still has to
-present the host's private key, which never leaves the host.
+present the host's private key, which never leaves the host, or one of the keys
+you trusted on that laptop.
+
+**Phone keys (`ferry tmux-key`).** Client-local by design: the host never
+distributes keys, so trusting a phone is a decision made on the laptop whose shell
+it opens. `add` takes a public key as a file, `-` for stdin, or the words of the
+line. It accepts exactly one key of a known type (`ssh-ed25519`, `ecdsa-sha2-*`,
+`ssh-rsa`, and the `sk-` security-key types), checks that the base64 body decodes
+and names the same type, and refuses anything else: a private key, an options
+prefix such as `command="..."`, two keys at once. The store,
+`~/.config/ferry/tmux-keys` (0600, written atomically), holds one
+`<type> <body> ferry-tmux-key:<name>` line per key; the name defaults to the key's
+comment, and `--name` sets it. Adding the same key again is a no-op whatever
+name you pass; a name that already belongs to another key is refused. Every add
+and revoke rewrites the running no-sudo sshd's `authorized_keys` (the host key,
+then the store), and sshd reads that file on each login, so the change applies
+with no restart; `_tmux_user_sshd_start` writes the same render at every start.
+`--system` also appends the marked line to `~/.ssh/authorized_keys` (made 0600
+if new) for a laptop on the system sshd. It skips a key already present there
+with the marker, leaves a line you wrote for the same key alone, and `revoke`
+deletes only marked lines whose key matches, reporting any unmarked copy it
+left. `list` shows name, SHA256 fingerprint and which sshd trusts each key.
+
+**Which address phones get (`ferry advertise`).** `auto` (the default) is the
+LAN address ferry already prints. `lan` is the first private (RFC 1918) IPv4 on
+an interface that is not ZeroTier, a bridge, `vmnet` or `utun`. `zerotier` is the
+IPv4 on a `zt*` interface (Linux) or a `feth<N>` one (macOS's ZeroTier driver);
+`FERRY_ZT_IFACE` names a different one. A literal IPv4 is used as is, and
+`0.0.0.0` is refused because nobody can dial it. The order is `--advertise`, then
+`FERRY_ADVERTISE`, then `~/.config/ferry/advertise`, then `auto`. A choice that
+does not resolve prints the reason and no ssh line, and never falls back to
+another network. `ferry status` prints one `ssh -p <port> <user>@<ip>` line per
+tmux client when the relay binds every interface or binds that IP, and otherwise
+names the bind that excludes it. The user is shown as `<user>` if the relay did
+not record a safe one.
+
+**Several bind addresses.** `ferry relay --bind a,b` resolves each item (`lan`,
+`zerotier`, an IPv4), drops duplicates, and collapses to `0.0.0.0` if that is in
+the list. An item that does not resolve right now is skipped with a warning; if
+none resolve, the relay refuses to start, and a word that is not an address is
+refused outright and not remembered. The spec (not the resolved IPs) is saved to
+`~/.config/ferry/relay-bind`, so `--bind zerotier` follows a changed ZeroTier
+address on the next start; `--bind default` deletes it. Each registration opens
+one listener per address, skips one that cannot bind, and fails only if none
+bind. The relay state keeps `bind` (the first address, for older readers) and
+`binds` (all of them).
 
 ## Local model known issues
 

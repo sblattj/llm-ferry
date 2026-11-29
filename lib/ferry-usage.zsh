@@ -66,6 +66,7 @@ Commands:
                        route config); the GPU lanes stay warm. The fast path for
                        editing ~/.config/ferry/litellm.yaml.
   status             [Dual] Show server listeners, active models, and client test commands
+                       [--advertise auto|lan|zerotier|IPv4] picks the Blink/iOS ssh line address
   update             [Dual] Catch this machine up. Detects host vs client from
                        ~/.config/ferry/client.json and runs that role's reset:
                        a host rebuilds from its checkout, a client re-pulls
@@ -88,7 +89,10 @@ Commands:
                        ferry inbox [-n N] [-f] [--all] [--path]
   relay              [Host] Accept reverse-expose registrations so a client can
                        publish one of ITS local ports through this host
-                       ferry relay [--port P] [--bind ADDR] [--token] [--foreground]
+                       ferry relay [--port P] [--bind LIST] [--token] [--foreground]
+                       --bind LIST: comma-separated IPv4s, lan, zerotier (e.g. lan,zerotier); remembered
+  advertise          [Host] Which address 'ferry status' hands a phone for its ssh line
+                       ferry advertise [auto|lan|zerotier|IPv4]
   autostart          [Host] Survive a reboot: install a launchd LaunchAgent that runs
                        'ferry boot' at login (endpoint, share server, relay)
                        ferry autostart install [--quiet] [--dry-run] | uninstall | status
@@ -104,6 +108,8 @@ Commands:
                        the system one on 22 if Remote Login is on, else a no-sudo sshd of
                        its own that trusts only the host's ferry key
                        ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]
+  tmux-key           [Client] Trust another ssh key (a phone's Blink key) for expose-tmux's sshd
+                       ferry tmux-key add <pubkey|file|-> [--name N] [--system] | list | revoke <name|fp|key>
   env                [Client] Emit shell exports so downloads route via the host proxy
                        eval "\$(ferry env --host H)"  [--proxy-port P] [--hf-port P2] [--write]
   opencode           [Client] Auto-wire opencode to route through the host (detects served models)

@@ -35,16 +35,20 @@ cmd_relay() {
     exit 1
   fi
 
-  local relay_port="$RELAY_PORT" bind_addr="0.0.0.0" foreground=0 show_token=0
+  local relay_port="$RELAY_PORT" bind_addr="" bind_given=0 foreground=0 show_token=0
   # Default, not empty: a hand-run `ferry relay --foreground` should be just as
   # killable by `ferry down` as a backgrounded one.
   local marker="ferry-relay-marker"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --port)       relay_port="$2"; shift 2 ;;
-      --bind)       bind_addr="$2"; shift 2 ;;
+      --bind)       if [[ $# -lt 2 ]]; then echo "Error: --bind needs an address list"; exit 1; fi
+                    bind_addr="$2"; bind_given=1; shift 2 ;;
       --foreground) foreground=1; shift ;;
       --token)      show_token=1; shift ;;
+      # Internal: the background launch hands its RESOLVED list to the foreground
+      # child, which must not overwrite the remembered (symbolic) choice.
+      --resolved-bind) bind_addr="$2"; bind_given=2; shift 2 ;;
       # Sentinel carried into the SERVER's argv so `ferry down` can find it; the
       # same trick cmd_share uses. It must ride on the process that actually holds
       # the port, which is why the python is exec'd below rather than spawned.
@@ -52,8 +56,12 @@ cmd_relay() {
       -h|--help)
         echo "Usage: ferry relay [--port P] [--bind ADDR] [--foreground] [--token]"
         echo "  --port P      control port clients dial [default: $RELAY_PORT]"
-        echo "  --bind ADDR   what published ports bind to [default: 0.0.0.0, i.e. the LAN]"
+        echo "  --bind LIST   what published ports bind to, comma-separated [default: 0.0.0.0, every interface]"
+        echo "                  each entry: an IPv4, lan (this host's LAN address) or zerotier (its ZeroTier one),"
+        echo "                  resolved at each start: --bind lan,zerotier serves the LAN and a ZeroTier phone only"
         echo "                  --bind 127.0.0.1 keeps an exposure on this machine only"
+        echo "                  remembered in ~/.config/ferry/relay-bind (so 'ferry boot' reuses it);"
+        echo "                  --bind default forgets it"
         echo "  --foreground  run in this terminal instead of the background"
         echo "  --token       print the shared token and exit"
         echo "Stop it with 'ferry down'."
@@ -75,6 +83,39 @@ cmd_relay() {
   if (( show_token )); then
     echo "$token"
     return 0
+  fi
+
+  # Which addresses published ports bind to. An explicit --bind is remembered, so
+  # 'ferry boot' (which runs a bare 'ferry relay') brings the same choice back.
+  if (( bind_given == 1 )); then
+    if [[ "$bind_addr" == "default" ]]; then
+      rm -f "$RELAY_BIND_FILE"
+      bind_addr=""
+    else
+      local _berr _brc=0
+      _berr="$(_relay_bind_resolve "$bind_addr" 2>&1 >/dev/null)" || _brc=$?
+      if (( _brc == 2 )); then
+        echo "Error: --bind: $_berr"
+        exit 1
+      fi
+      print -r -- "$bind_addr" > "$RELAY_BIND_FILE"
+    fi
+  elif (( bind_given == 0 )) && [[ -f "$RELAY_BIND_FILE" ]]; then
+    bind_addr="$(head -n 1 "$RELAY_BIND_FILE" | tr -d '[:space:]')"
+  fi
+  [[ -n "$bind_addr" ]] || bind_addr="0.0.0.0"
+  local bind_spec="$bind_addr"
+  if (( bind_given != 2 )); then
+    local _brc=0
+    bind_addr="$(_relay_bind_resolve "$bind_spec")" || _brc=$?
+    if (( _brc == 2 )) || [[ -z "$bind_addr" ]]; then
+      echo "Error: none of the bind addresses '$bind_spec' resolve on this host:"
+      _relay_bind_resolve "$bind_spec" 2>&1 >/dev/null | sed 's/^/       /'
+      exit 1
+    fi
+    if (( _brc == 1 )); then
+      _relay_bind_resolve "$bind_spec" 2>&1 >/dev/null | sed 's/^/WARNING: skipping /'
+    fi
   fi
 
   # The host's tmux key: the one identity `ferry tmux` offers, and the only key a
@@ -111,7 +152,9 @@ cmd_relay() {
     echo "                    LLM-FERRY REVERSE RELAY"
     echo "================================================================="
     echo "Control port:   $relay_port   (clients dial this, outbound)"
-    echo "Published ports bind to: $bind_addr"
+    local _bind_note=""
+    [[ "$bind_spec" != "$bind_addr" ]] && _bind_note="  (from: $bind_spec)"
+    echo "Published ports bind to: ${bind_addr//,/, }$_bind_note"
     echo "Log:            $RELAY_LOG"
     echo "================================================================="
     echo ">>> On the client, publish a local service through this host:"
@@ -125,7 +168,7 @@ cmd_relay() {
     _ferry_reset_log "$RELAY_LOG"
     # Re-invoke this same script in --foreground rather than duplicating the
     # server: one implementation, one heredoc, and the sentinel lands in argv.
-    nohup "$FERRY_BIN_PATH" relay --foreground --port "$relay_port" --bind "$bind_addr" \
+    nohup "$FERRY_BIN_PATH" relay --foreground --port "$relay_port" --resolved-bind "$bind_addr" \
       --marker ferry-relay-marker > "$RELAY_LOG" 2>&1 & disown
     sleep 1
     if lsof -nP -iTCP:"$relay_port" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -150,6 +193,9 @@ import hmac, json, os, re, socket, sys, threading, time
 port, bind_addr, token_file, state_file, reserved_csv, tmux_pub_file = sys.argv[1:7]
 port = int(port)
 reserved = {int(p) for p in reserved_csv.split(",") if p.strip()}
+# One or more IPv4s, comma-separated (`ferry relay --bind lan,zerotier`, resolved by
+# the shell). Each published port gets one listener per address.
+bind_addrs = [a.strip() for a in bind_addr.split(",") if a.strip()] or ["0.0.0.0"]
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -182,6 +228,7 @@ def send_json(sock, obj):
 # --- shared state -----------------------------------------------------------
 pending = {}                       # conn id -> public socket awaiting its data conn
 pending_lock = threading.Lock()
+next_cid = [0]                     # guarded by pending_lock
 published = {}                     # public port -> what `ferry status` reports
 published_lock = threading.Lock()
 
@@ -251,20 +298,35 @@ def serve_registration(ctrl, addr, req):
                          "error": f"port {public_port} belongs to ferry itself; pick another"})
         return
 
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        listener.bind((bind_addr, public_port))
-        listener.listen(64)
-    except OSError as e:
-        send_json(ctrl, {"ok": False, "error": f"cannot bind {bind_addr}:{public_port} ({e})"})
-        close_quietly(listener)
+    # One listener per bind address. An address that cannot be bound right now (a
+    # ZeroTier interface that went away since the relay started) is skipped and
+    # logged; the registration fails only when NONE binds.
+    listeners, bound, errors = [], [], []
+    for a in bind_addrs:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind((a, public_port))
+            listener.listen(64)
+        except OSError as e:
+            errors.append(f"cannot bind {a}:{public_port} ({e})")
+            close_quietly(listener)
+            continue
+        listeners.append(listener)
+        bound.append(a)
+    if not listeners:
+        send_json(ctrl, {"ok": False, "error": "; ".join(errors)})
         return
+    for err in errors:
+        log(f"{err}; serving port {public_port} on {', '.join(bound)} only")
+    bind_str = bound[0]
 
-    send_json(ctrl, {"ok": True, "public_port": public_port, "bind": bind_addr})
+    # "bind" stays one address (what older readers parse); "binds" lists them all.
+    send_json(ctrl, {"ok": True, "public_port": public_port, "bind": bind_str, "binds": bound})
     with published_lock:
         published[public_port] = {"client": addr[0], "label": label, "kind": kind,
-                                  "since": time.strftime("%Y-%m-%d %H:%M:%S"), "bind": bind_addr}
+                                  "since": time.strftime("%Y-%m-%d %H:%M:%S"), "bind": bind_str,
+                                  "binds": bound}
         if user:
             published[public_port]["user"] = user
         # Set only by a client running its own no-sudo sshd: that sshd has a
@@ -272,21 +334,23 @@ def serve_registration(ctrl, addr, req):
         if req.get("sshd") == "user":
             published[public_port]["sshd"] = "user"
     write_state()
-    log(f"published {bind_addr}:{public_port} for {addr[0]} {('(' + label + ')') if label else ''}")
+    log(f"published {','.join(bound)}:{public_port} for {addr[0]} {('(' + label + ')') if label else ''}")
 
     ctrl_lock = threading.Lock()
     stop = threading.Event()
-    counter = [0]
 
-    def accept_loop():
+    def accept_loop(listener):
         while not stop.is_set():
             try:
                 pub, who = listener.accept()
             except OSError:
                 break
-            counter[0] += 1
-            cid = counter[0]
+            # Ids come from ONE relay-wide counter: `pending` is shared by every
+            # registration and every listener, so a per-registration count would
+            # let two of them park different sockets under the same id.
             with pending_lock:
+                next_cid[0] += 1
+                cid = next_cid[0]
                 pending[cid] = pub
             try:
                 with ctrl_lock:
@@ -306,8 +370,8 @@ def serve_registration(ctrl, addr, req):
             log(f"conn {cid} was never claimed by the client — dropping it")
             close_quietly(sock)
 
-    acceptor = threading.Thread(target=accept_loop, daemon=True)
-    acceptor.start()
+    for listener in listeners:
+        threading.Thread(target=accept_loop, args=(listener,), daemon=True).start()
 
     # The control connection carries nothing else from the client, so a read that
     # returns empty IS the disconnect. That is the teardown signal.
@@ -319,7 +383,8 @@ def serve_registration(ctrl, addr, req):
         pass
     finally:
         stop.set()
-        close_quietly(listener)
+        for listener in listeners:
+            close_quietly(listener)
         with published_lock:
             published.pop(public_port, None)
         write_state()
@@ -328,7 +393,7 @@ def serve_registration(ctrl, addr, req):
             pending.clear()
         for sock in orphans:
             close_quietly(sock)
-        log(f"unpublished {bind_addr}:{public_port} (client {addr[0]} disconnected)")
+        log(f"unpublished {','.join(bound)}:{public_port} (client {addr[0]} disconnected)")
 
 def handle(sock, addr):
     sock.settimeout(20)
@@ -411,6 +476,41 @@ finally:
         published.clear()
     write_state()
 PYEOF
+}
+
+# _relay_bind_resolve <list> — turn a comma-separated --bind list (IPv4s, lan,
+# zerotier) into the IPv4 list the relay binds, deduplicated, on stdout. 0.0.0.0
+# anywhere in it means every interface, so it alone is kept. rc 0 all resolved;
+# rc 1 some did not (each reason on stderr, the rest still printed); rc 2 a word is
+# not an address at all, or nothing resolved.
+_relay_bind_resolve() {
+  local spec="$1" item ip rc=0 any=0 bad=0
+  local -a out=()
+  for item in ${(s:,:)spec}; do
+    item="${item//[[:space:]]/}"
+    [[ -n "$item" ]] || continue
+    case "$item" in
+      lan|zerotier|zt) ;;
+      *) if ! _ferry_is_ipv4 "$item"; then
+           echo "'$item' is not an IPv4 address, lan or zerotier" >&2
+           return 2
+         fi ;;
+    esac
+    if ip="$(_ferry_resolve_addr "$item")"; then
+      any=1
+      (( ${out[(Ie)$ip]} )) || out+=("$ip")
+    else
+      echo "$item: $ip" >&2
+      bad=1
+    fi
+  done
+  (( any )) || { (( bad )) || echo "empty bind list" >&2; return 2; }
+  if (( ${out[(Ie)0.0.0.0]} )); then
+    out=(0.0.0.0)
+  fi
+  print -r -- "${(j:,:)out}"
+  (( bad )) && return 1
+  return 0
 }
 
 # _relay_token_resolve <flag-value> — print the relay token: the flag, then the
@@ -639,7 +739,9 @@ try:
 except OSError:
     pass
 
-print(f"    Published. Visitors reach it at {resp.get('bind')}:{resp['public_port']} on the host.",
+_binds = resp.get("binds") if isinstance(resp.get("binds"), list) else [resp.get("bind")]
+_where = ", ".join(f"{b}:{resp['public_port']}" for b in _binds)
+print(f"    Published. Visitors reach it at {_where} on the host.",
       flush=True)
 
 ctrl.settimeout(None)

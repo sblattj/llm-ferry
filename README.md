@@ -201,6 +201,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.53.0: a phone reaches a laptop's tmux over ZeroTier](docs/releases/v1.53.0.md)**: `ferry tmux-key` trusts a phone's Blink key on a laptop, `ferry advertise` picks the address phones get, `ferry status` prints the paste-ready Blink line, and `ferry relay --bind` takes a list.
 - **[v1.52.0: every agentic coding CLI](docs/releases/v1.52.0.md)**: `ferry <client>` for 14 more coding CLIs (Pi, Gemini CLI, Aider, Goose, Crush, Copilot CLI, ...), each proven end to end against the real binary; `ferry agents` lists them; bootstrap, reset and cleanup drive the same registry.
 - **[v1.39.0 — per-device keys](docs/releases/v1.39.0.md)** — every client gets its own revocable key at bootstrap, with optional lane, requests-per-minute and monthly token limits; `ferry keys` manages them and the dash shows who spent what.
 - **[v1.38.0 — safe help, clean pipes, named offers](docs/releases/v1.38.0.md)** — `--help` never runs a subcommand, colour only on a terminal, `ferry offer --as NAME` with `.app` signatures intact, and releases cut automatically on tag push.
@@ -368,9 +369,35 @@ ferry serve-vnc                    # host: browser VNC viewer + WebSocket bridge
 ferry expose-tmux --token <token>  # client: publish an sshd (system one if Remote Login is on, else a no-sudo one; kind: tmux)
 ferry tmux                         # host: ssh in through the relay and attach a tmux session
 ferry tmux --dir '~/code/foo'      # same, but a NEW session starts in that client directory (~ = the client's home)
+ferry tmux-key add ~/blink.pub     # client: also trust another key (a phone's Blink key); list / revoke undo it
 ```
 
-For `expose-tmux`, ssh is what authenticates and encrypts. Remote Login is no longer required: with it off (or with `--user-sshd`) the client runs its own no-sudo sshd on `127.0.0.1`, pubkey-only, trusting just the host's ferry key (`~/.config/ferry/tmux_ed25519`, made by `ferry relay` and fetched over the relay), and stops it with the tunnel; `--system-sshd` forces the system sshd on port 22. The token authenticates the client that *registers* — expose something with its own auth. Ferry's own ports are refused as publish targets outright. Published ports bind the LAN by default (`--bind 127.0.0.1` keeps an exposure host-local); `ferry status` lists them, `ferry down` tears the relay down. How the bytes move, teardown semantics, and the VNC security model: [Deep dives](docs/deep-dives.md#reverse-expose--how-the-bytes-move).
+For `expose-tmux`, ssh is what authenticates and encrypts. Remote Login is no longer required: with it off (or with `--user-sshd`) the client runs its own no-sudo sshd on `127.0.0.1`, pubkey-only, trusting just the host's ferry key (`~/.config/ferry/tmux_ed25519`, made by `ferry relay` and fetched over the relay), and stops it with the tunnel; `--system-sshd` forces the system sshd on port 22. The token authenticates the client that *registers* — expose something with its own auth. Ferry's own ports are refused as publish targets outright. Published ports bind every interface by default; `--bind` takes a comma list of IPv4s, `lan` or `zerotier` (`--bind lan,zerotier`, or `--bind 127.0.0.1` to keep exposures host-local), remembers it for the next `ferry relay`, and `--bind default` forgets it. `ferry status` lists them, `ferry down` tears the relay down. How the bytes move, teardown semantics, and the VNC security model: [Deep dives](docs/deep-dives.md#reverse-expose--how-the-bytes-move).
+
+### Phone or tablet over ZeroTier (Blink)
+
+An iPhone or iPad on the same [ZeroTier](https://www.zerotier.com) network as the host can open a client's tmux from anywhere, with no port forwarding. The phone dials the host's ZeroTier address, the relay splices it to the laptop that ran `expose-tmux`, and the laptop's sshd decides whether the phone's key gets in.
+
+S-T: ZeroTier is a private network your devices join from anywhere, so the phone sees the host at a fixed `10.x` address even on cellular.
+
+```bash
+# host, once: hand phones the ZeroTier address (default: the LAN one)
+ferry advertise zerotier
+
+# client (the laptop), once per phone key; no restart, it works on the next login
+ferry tmux-key add 'ssh-ed25519 AAAA... blink@iphone'   # paste the key from Blink: Settings > Keys > (key) > Copy Public Key
+ferry tmux-key list
+ferry tmux-key revoke blink@iphone                       # by name, fingerprint or the key itself
+
+# host: the line to paste into Blink, one per published laptop
+ferry status
+#   Blink/iOS (zerotier):  ssh -p 8101 alice@10.147.17.5
+```
+
+- **Use the IP, not `.local`.** Bonjour names do not cross ZeroTier on iOS, so `ferry status` prints the address itself. `ferry advertise` with no argument shows what it would print and both candidates; `FERRY_ADVERTISE=` or `ferry status --advertise lan|zerotier|<IPv4>` overrides it once. When ZeroTier is down, `zerotier` resolves to nothing rather than falling back to the LAN.
+- **The relay must listen on that address.** The default (every interface) already does. If you narrowed it, use `ferry relay --bind lan,zerotier`; `ferry status` says when the advertised address is not one the relay binds.
+- **Where the trust lives.** Keys are stored in `~/.config/ferry/tmux-keys` (0600) on the laptop and written into the no-sudo sshd's `authorized_keys` next to the host's ferry key, now and on every `expose-tmux` start, so they survive restarts. A laptop that publishes its system sshd (Remote Login) needs `ferry tmux-key add <key> --system`: that appends one line ending in `ferry-tmux-key:<name>` to `~/.ssh/authorized_keys`, and `revoke` removes only lines with that marker, never yours. Revoking does not close a session that is already open.
+- **Mosh.** Mosh needs UDP straight to the machine it runs on, and the relay only carries TCP, so mosh to a laptop is not supported. Mosh to the host instead (`mosh alice@10.147.17.5` in Blink), then run `ferry tmux` there: the roaming and the flaky-network handling cover the phone's leg, and the host's leg to the laptop is the relay's ssh.
 
 ## Remote access (Tailscale)
 

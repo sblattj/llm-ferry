@@ -98,6 +98,116 @@ detect_lan_ip() {
   fi
 }
 
+# _ferry_ipv4_by_iface — one "<interface> <ipv4>" line per non-loopback address, in
+# the order the OS lists them. FERRY_IFADDRS_FILE (tests) replaces the live read.
+_ferry_ipv4_by_iface() {
+  if [[ -n "${FERRY_IFADDRS_FILE:-}" ]]; then
+    cat "$FERRY_IFADDRS_FILE"
+    return 0
+  fi
+  if (( IS_MAC )); then
+    ifconfig 2>/dev/null | awk '/^[^ \t]/ { sub(":.*", "", $1); ifc = $1 }
+      $1 == "inet" && $2 != "127.0.0.1" { print ifc, $2 }'
+  else
+    ip -4 -o addr show 2>/dev/null | awk '$4 !~ /^127\./ { sub("/.*", "", $4); print $2, $4 }'
+  fi
+}
+
+# _ferry_is_zt_iface <name> — is this interface ZeroTier's? ZeroTier names its taps
+# zt* (Linux, older macOS) or feth<N> (macOS 1.6+, a fake-ethernet pair). Set
+# FERRY_ZT_IFACE to an exact name when something else on the machine uses feth.
+_ferry_is_zt_iface() {
+  local name="$1"
+  if [[ -n "${FERRY_ZT_IFACE:-}" ]]; then
+    [[ "$name" == "$FERRY_ZT_IFACE" ]]
+    return
+  fi
+  [[ "$name" == zt* || "$name" == feth<-> ]]
+}
+
+_ferry_is_rfc1918() {
+  [[ "$1" == 192.168.* || "$1" == 10.* || "$1" == 172.1[6-9].* || "$1" == 172.2[0-9].* || "$1" == 172.3[0-1].* ]]
+}
+
+_ferry_is_ipv4() {
+  python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$1" 2>/dev/null
+}
+
+# detect_zerotier_ip — the first IPv4 on a ZeroTier interface; rc 1 when there is none.
+detect_zerotier_ip() {
+  local ifc ip
+  while read -r ifc ip; do
+    [[ -n "$ip" ]] || continue
+    if _ferry_is_zt_iface "$ifc"; then
+      echo "$ip"
+      return 0
+    fi
+  done < <(_ferry_ipv4_by_iface)
+  return 1
+}
+
+# detect_lan_only_ip — the first private (RFC 1918) IPv4 that is a real LAN: not on
+# ZeroTier, a VM bridge (bridge*, vmnet*) or a VPN tunnel (utun*). rc 1 when none.
+detect_lan_only_ip() {
+  local ifc ip
+  while read -r ifc ip; do
+    [[ -n "$ip" ]] || continue
+    _ferry_is_zt_iface "$ifc" && continue
+    [[ "$ifc" == bridge* || "$ifc" == vmnet* || "$ifc" == utun* ]] && continue
+    if _ferry_is_rfc1918 "$ip"; then
+      echo "$ip"
+      return 0
+    fi
+  done < <(_ferry_ipv4_by_iface)
+  return 1
+}
+
+# The address ferry tells a phone or tablet to dial (the Blink line in `ferry status`).
+# auto (default) = detect_lan_ip, unchanged; lan / zerotier pick that network on
+# purpose; anything else must be a literal IPv4. Set with `ferry advertise`, or
+# per run with FERRY_ADVERTISE or `ferry status --advertise`.
+ADVERTISE_FILE="$HOME/.config/ferry/advertise"
+
+# _ferry_advertise_choice [override] — print the active choice word or IP.
+_ferry_advertise_choice() {
+  local c="${1:-${FERRY_ADVERTISE:-}}"
+  if [[ -z "$c" && -f "$ADVERTISE_FILE" ]]; then
+    c="$(head -n 1 "$ADVERTISE_FILE" 2>/dev/null | tr -d '[:space:]')"
+  fi
+  echo "${c:-auto}"
+}
+
+# _ferry_resolve_addr <auto|lan|zerotier|IPv4> — print the IPv4 it means right now.
+# rc 1 with the reason on stdout when it cannot be resolved. Never falls back from
+# zerotier to the LAN: a phone off the LAN cannot use a LAN address.
+_ferry_resolve_addr() {
+  local c="$1" ip=""
+  case "$c" in
+    auto|"")
+      ip="$(detect_lan_ip)"
+      [[ -n "$ip" && "$ip" != "Unknown-IP" ]] || { echo "no IPv4 address found"; return 1; } ;;
+    lan)
+      ip="$(detect_lan_only_ip)" || { echo "no LAN address (a private IPv4 that is not ZeroTier, a VM bridge or a tunnel)"; return 1; } ;;
+    zerotier|zt)
+      ip="$(detect_zerotier_ip)" || { echo "no ZeroTier address (no zt* or feth<N> interface with an IPv4; is ZeroTier joined? FERRY_ZT_IFACE names a custom one)"; return 1; } ;;
+    0.0.0.0)
+      ip="0.0.0.0" ;;
+    *)
+      if _ferry_is_ipv4 "$c"; then
+        ip="$c"
+      else
+        echo "'$c' is not auto, lan, zerotier or an IPv4 address"
+        return 1
+      fi ;;
+  esac
+  echo "$ip"
+}
+
+# advertise_ip [override] — the address to hand a phone, per _ferry_advertise_choice.
+advertise_ip() {
+  _ferry_resolve_addr "$(_ferry_advertise_choice "${1:-}")"
+}
+
 # detect_mdns_name — this host's advertised .local name, lowercased.
 #   macOS: scutil --get LocalHostName + ".local".
 #   Linux: <hostname -s> + ".local" (avahi advertises <hostname>.local).
@@ -323,6 +433,9 @@ HQ_LOG="$HOME/.config/ferry/client_logs.txt"
 RELAY_TOKEN_FILE="$HOME/.config/ferry/relay-token"
 RELAY_STATE_FILE="$HOME/.config/ferry/relay-published.json"
 RELAY_LOG="$LOG_DIR/relay-$RELAY_PORT.log"
+# The relay's remembered --bind list (symbolic: lan,zerotier stays lan,zerotier and is
+# resolved at each start). Absent = 0.0.0.0, every interface.
+RELAY_BIND_FILE="$HOME/.config/ferry/relay-bind"
 
 # `ferry expose-tmux` without Remote Login: the client runs its OWN sshd as an
 # ordinary user (no sudo) on a free high port, and trusts only the host's ferry

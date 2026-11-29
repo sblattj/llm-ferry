@@ -146,7 +146,9 @@ _tmux_user_sshd_start() {
     ssh-keygen -q -t ed25519 -N '' -C "ferry-tmux-sshd" -f "$dir/hostkey" >/dev/null || return 1
     chmod 600 "$dir/hostkey"
   fi
-  print -r -- "$pubkey" > "$dir/authorized_keys"; chmod 600 "$dir/authorized_keys"
+  # The host's ferry key, plus every key `ferry tmux-key add` trusted on this machine
+  # (a phone's Blink key), written atomically: sshd reads this file on every login.
+  _tmux_keys_py render "$pubkey" || return 1
 
   # A previous run that crashed leaves its sshd behind; only kill a process that is
   # provably ours (its command line names OUR config), never whatever reused the pid.
@@ -209,7 +211,8 @@ cmd_expose_tmux() {
       -h|--help)
         echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]"
         echo "  Default: use this machine's sshd on 22 if Remote Login is on, else run a no-sudo sshd"
-        echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only, only the host's ferry key)"
+        echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only: the host's ferry key, plus"
+        echo "                 any key 'ferry tmux-key add' trusted here, e.g. a phone's)"
         echo "  --system-sshd  require the sshd on port 22 (needs Remote Login in System Settings)"
         echo "  --local PORT   publish the sshd already listening on PORT"
         echo "  --as PUBLIC    the port it is served from on the host [default: $TMUX_PORT]"
@@ -407,9 +410,16 @@ if dir_given:
         dir_opt = " -c " + shlex.quote(start_dir)
 
 bind = str(info.get("bind") or "")
-addr = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+binds = info.get("binds") if isinstance(info.get("binds"), list) else [bind]
+binds = [str(b or "") for b in binds] or [""]
+# Loopback when the port listens there (every interface counts); else the first
+# address it is bound to (`ferry relay --bind lan,zerotier` binds no loopback).
+if any(b in ("", "0.0.0.0", "127.0.0.1") for b in binds):
+    addr = "127.0.0.1"
+else:
+    addr = binds[0]
 if not re.fullmatch(r"[A-Za-z0-9.:-]+", addr) or addr.startswith("-"):
-    fail(f"the relay reports an unusable bind address '{bind}'", show=False)
+    fail(f"the relay reports an unusable bind address '{addr}'", show=False)
 
 # HostKeyAlias keeps known_hosts entries per client: a reused port must not
 # collide with the previous client's host key.

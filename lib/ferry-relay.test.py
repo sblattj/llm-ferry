@@ -15,6 +15,7 @@ outlives its client is an open port nobody remembers opening.
 """
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -739,6 +740,167 @@ class ExposeTmuxUserSshdTest(RelayTest):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("bad token", r.stdout)
         self.assertIn("ferry relay --token", r.stdout)
+
+
+def a_non_loopback_ipv4():
+    """An IPv4 this machine really has besides loopback, or None (no route at all)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None if ip.startswith("127.") or ip == "0.0.0.0" else ip
+
+
+def can_connect(ip, port):
+    try:
+        with socket.create_connection((ip, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+class RelayMultiBindTest(RelayTest):
+    """`ferry relay --bind` takes a comma list (IPv4s, lan, zerotier): one listener
+    per address, `bind` stays one string for old readers, `binds` lists them all."""
+
+    def env(self):
+        e = super().env()
+        # The interface table lan/zerotier resolve against: no ZeroTier here, and a
+        # LAN address that is only the loopback so the test can really bind it.
+        path = os.path.join(self.home, "ifaddrs")
+        with open(path, "w") as f:
+            f.write(f"en0 {getattr(self, 'lan_ip', '127.0.0.1')}\n")
+        e["FERRY_IFADDRS_FILE"] = path
+        return e
+
+    def bind_file(self):
+        return os.path.join(self.home, ".config", "ferry", "relay-bind")
+
+    def test_two_addresses_each_get_a_listener(self):
+        ip = a_non_loopback_ipv4()
+        if ip is None:
+            self.skipTest("no non-loopback IPv4 on this machine")
+        self.start_relay(bind=f"127.0.0.1,{ip}")
+        self.start_expose()
+        self.wait_for_port(self.public_port, "the published port")
+        entry = self.state()[str(self.public_port)]
+        self.assertEqual(entry["binds"], ["127.0.0.1", ip])
+        self.assertEqual(entry["bind"], "127.0.0.1", "bind stays a single string for old readers")
+        self.assertTrue(can_connect(ip, self.public_port), f"{ip} does not answer")
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+
+    def test_an_address_that_cannot_bind_is_skipped_not_fatal(self):
+        # 10.255.255.1 resolves (a literal) but is not on this host: the listener
+        # bind fails, and the port is still served on the loopback.
+        relay = self.start_relay(bind="127.0.0.1,10.255.255.1")
+        self.start_expose()
+        self.wait_for_port(self.public_port, "the published port")
+        entry = self.state()[str(self.public_port)]
+        self.assertEqual(entry["binds"], ["127.0.0.1"])
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+
+    def test_zero_zero_anywhere_means_every_interface(self):
+        self.start_relay(bind="127.0.0.1,0.0.0.0")
+        self.start_expose()
+        self.wait_for_port(self.public_port, "the published port")
+        self.assertEqual(self.state()[str(self.public_port)]["binds"], ["0.0.0.0"])
+
+    def test_lan_resolves_and_a_missing_zerotier_is_skipped_with_a_warning(self):
+        ip = a_non_loopback_ipv4()
+        if ip is None or not re.match(r"(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.", ip):
+            self.skipTest("no private (RFC 1918) IPv4 on this machine to stand in for the LAN")
+        self.lan_ip = ip
+        p = self.ferry("relay", "--foreground", "--port", str(self.relay_port), "--bind", "lan,zerotier")
+        self.wait_for_port(self.relay_port, "the relay control port")
+        self.start_expose()
+        end = time.time() + 15
+        while time.time() < end and not can_connect(ip, self.public_port):
+            time.sleep(0.15)
+        self.assertEqual(self.state()[str(self.public_port)]["binds"], [ip])
+        self.assertTrue(can_connect(ip, self.public_port))
+        self.assertFalse(can_connect("127.0.0.1", self.public_port), "bound to the LAN only")
+        self.kill(p)
+        out = p.stdout.read()
+        self.assertIn("WARNING: skipping zerotier: no ZeroTier address", out)
+
+    def test_a_word_that_is_not_an_address_is_refused(self):
+        r = self.run_ferry("relay", "--foreground", "--port", str(self.relay_port), "--bind", "127.0.0.1,lna")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("'lna' is not an IPv4 address, lan or zerotier", r.stdout)
+        self.assertFalse(os.path.exists(self.bind_file()), "a refused --bind must not be remembered")
+
+    def test_nothing_resolving_is_refused(self):
+        r = self.run_ferry("relay", "--foreground", "--port", str(self.relay_port), "--bind", "zerotier")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("--bind: zerotier: no ZeroTier address", r.stdout)
+        self.assertFalse(os.path.exists(self.bind_file()))
+
+    def test_a_remembered_list_that_resolves_to_nothing_is_refused(self):
+        os.makedirs(os.path.dirname(self.bind_file()), exist_ok=True)
+        with open(self.bind_file(), "w") as f:
+            f.write("zerotier\n")
+        r = self.run_ferry("relay", "--foreground", "--port", str(self.relay_port))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("none of the bind addresses 'zerotier' resolve on this host", r.stdout)
+
+    def test_the_bind_list_is_remembered_and_default_forgets_it(self):
+        p = self.start_relay(bind="lan,127.0.0.1")
+        with open(self.bind_file()) as f:
+            self.assertEqual(f.read().strip(), "lan,127.0.0.1", "the symbolic form is what is kept")
+        self.kill(p)
+        # A bare relay (what `ferry boot` runs) reuses it: resolved, deduplicated.
+        p = self.ferry("relay", "--foreground", "--port", str(self.relay_port))
+        self.wait_for_port(self.relay_port, "the relay control port")
+        self.start_expose()
+        self.wait_for_port(self.public_port, "the published port")
+        self.assertEqual(self.state()[str(self.public_port)]["binds"], ["127.0.0.1"])
+        self.kill(p)
+        p = self.ferry("relay", "--foreground", "--port", str(self.relay_port), "--bind", "default")
+        self.wait_for_port(self.relay_port, "the relay control port")
+        self.assertFalse(os.path.exists(self.bind_file()))
+
+    def test_the_client_prints_every_address(self):
+        ip = a_non_loopback_ipv4()
+        if ip is None:
+            self.skipTest("no non-loopback IPv4 on this machine")
+        self.start_relay(bind=f"127.0.0.1,{ip}")
+        e = self.start_expose()
+        self.wait_for_port(self.public_port, "the published port")
+        line = ""
+        end = time.time() + 10
+        while time.time() < end and "Published" not in line:
+            line = e.stdout.readline()
+        self.assertIn(f"127.0.0.1:{self.public_port}, {ip}:{self.public_port}", line)
+
+    def test_connection_ids_are_unique_across_registrations(self):
+        # `pending` is relay-wide: two clients' first visitors must not share id 1.
+        other = EchoService(); other.start(); self.addCleanup(other.shutdown)
+        # Not free_port(): macOS hands a just-freed ephemeral port to the next
+        # outbound dial (the first expose's own control connection) at once.
+        port2 = self.public_port
+        while port2 == self.public_port:
+            port2 = random.randint(20000, 30000)
+            if not can_connect("127.0.0.1", port2):
+                break
+        self.start_relay()
+        self.start_expose()
+        # One at a time: the second client's outbound dial must not land on the
+        # first one's not-yet-bound public port.
+        self.wait_for_port(self.public_port, "the first published port")
+        self.start_expose(local=other.port, public=port2)
+        self.wait_for_port(port2, "the second published port")
+        results = {}
+        def visit(port, key):
+            results[key] = self.round_trip(payload=f"{key}\n".encode(), port=port)
+        ts = [threading.Thread(target=visit, args=(p, k)) for p, k in
+              ((self.public_port, "a"), (port2, "b"), (self.public_port, "c"), (port2, "d"))]
+        for t in ts: t.start()
+        for t in ts: t.join(20)
+        self.assertEqual(results, {"a": b"a\n", "b": b"b\n", "c": b"c\n", "d": b"d\n"})
 
 
 if __name__ == "__main__":

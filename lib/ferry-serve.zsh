@@ -1226,6 +1226,20 @@ _ferry_port_holder() {
 }
 
 cmd_status() {
+  local adv_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --advertise)
+        if [[ $# -lt 2 ]]; then echo "Error: --advertise needs auto, lan, zerotier or an IPv4"; exit 1; fi
+        adv_override="$2"; shift 2 ;;
+      -h|--help)
+        echo "Usage: ferry status [--advertise auto|lan|zerotier|IPv4]"
+        echo "  --advertise X  which address the Blink/iOS ssh lines use, for this run only"
+        echo "                 (the saved choice is 'ferry advertise'; now: $(_ferry_advertise_choice))"
+        return 0 ;;
+      *) echo "Unknown option for 'ferry status': $1"; exit 1 ;;
+    esac
+  done
   _ferry_colors
   if (( CLIENT_MODE )); then
     echo "================================================================="
@@ -1269,6 +1283,13 @@ cmd_status() {
   echo "================================================================="
   echo "Host mDNS Domain:    http://$MDNS_NAME"
   echo "Host active LAN IP:  http://$LAN_IP"
+  local _adv_hdr _adv_hdr_rc=0
+  _adv_hdr="$(advertise_ip "$adv_override")" || _adv_hdr_rc=$?
+  if (( _adv_hdr_rc == 0 )); then
+    echo "Phone address:       $_adv_hdr  ($(_ferry_advertise_choice "$adv_override"); 'ferry advertise' changes it)"
+  else
+    echo "Phone address:       ${C_YELLOW}unresolved${C_RESET} ($(_ferry_advertise_choice "$adv_override"): $_adv_hdr)"
+  fi
   echo "================================================================="
 
   # Check active ports. $PORT is the client-facing door; the three lane ports are
@@ -1390,7 +1411,8 @@ try:
     for port, info in sorted(pub.items(), key=lambda kv: int(kv[0])):
         label = f" ({info['label']})" if info.get("label") else ""
         kind = info.get("kind", "tcp")
-        print(f"    Published {info.get('bind', '?')}:{port} [{kind}] for {info.get('client', '?')}{label}"
+        binds = info.get("binds") if isinstance(info.get("binds"), list) else [info.get("bind", "?")]
+        print(f"    Published {','.join(str(b) for b in binds)}:{port} [{kind}] for {info.get('client', '?')}{label}"
               f"  since {info.get('since', '?')}")
 except Exception:
     sys.exit(0)
@@ -1432,8 +1454,14 @@ PYEOF
       echo "    tmux client list skipped: $RELAY_STATE_FILE is stale (relay is down, start it with: ferry relay)"
     fi
   elif [[ -f "$RELAY_STATE_FILE" ]]; then
-    python3 - "$RELAY_STATE_FILE" <<'PYEOF' || true
-import json, sys
+    # The Blink/iOS line dials an IP (a .local name does not resolve over ZeroTier
+    # on iOS), the one `ferry advertise` chose. rc 1 = it could not be resolved.
+    local _adv_choice _adv_ip _adv_rc=0
+    _adv_choice="$(_ferry_advertise_choice "$adv_override")"
+    _adv_ip="$(_ferry_resolve_addr "$_adv_choice")" || _adv_rc=$?
+    python3 - "$RELAY_STATE_FILE" "$_adv_choice" "$_adv_ip" "$_adv_rc" <<'PYEOF' || true
+import json, re, shlex, sys
+choice, adv_ip, adv_rc = sys.argv[2], sys.argv[3], sys.argv[4]
 try:
     pub = json.load(open(sys.argv[1]))
     if not isinstance(pub, dict):
@@ -1442,9 +1470,22 @@ try:
              if str(p).isascii() and str(p).isdigit() and isinstance(i, dict) and i.get("kind") == "tmux"}
     if seats:
         print(">>> tmux clients (ssh through the relay):")
+        if adv_rc != "0":
+            print(f"    (no phone line: advertise '{choice}' does not resolve: {adv_ip}; see 'ferry advertise')")
     for port, info in sorted(seats.items(), key=lambda kv: int(kv[0])):
         who = info.get("label") or port
         print(f"    ferry tmux {who}    (port {port}, {info.get('client', '?')})")
+        if adv_rc != "0":
+            continue
+        binds = info.get("binds") if isinstance(info.get("binds"), list) else [info.get("bind") or "0.0.0.0"]
+        user = info.get("user") or ""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", user) or user.startswith("-"):
+            user = "<user>"
+        if "0.0.0.0" in binds or adv_ip in binds:
+            print(f"      Blink/iOS ({choice}):  ssh -p {port} {user}@{adv_ip}")
+        else:
+            print(f"      Blink/iOS: none; the relay binds {','.join(map(str, binds))}, not {adv_ip} ({choice})."
+                  f" Add it: ferry relay --bind ...")
 except Exception:
     sys.exit(0)
 PYEOF

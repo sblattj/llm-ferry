@@ -103,6 +103,116 @@ detect_lan_ip() {
   fi
 }
 
+# _ferry_ipv4_by_iface — one "<interface> <ipv4>" line per non-loopback address, in
+# the order the OS lists them. FERRY_IFADDRS_FILE (tests) replaces the live read.
+_ferry_ipv4_by_iface() {
+  if [[ -n "${FERRY_IFADDRS_FILE:-}" ]]; then
+    cat "$FERRY_IFADDRS_FILE"
+    return 0
+  fi
+  if (( IS_MAC )); then
+    ifconfig 2>/dev/null | awk '/^[^ \t]/ { sub(":.*", "", $1); ifc = $1 }
+      $1 == "inet" && $2 != "127.0.0.1" { print ifc, $2 }'
+  else
+    ip -4 -o addr show 2>/dev/null | awk '$4 !~ /^127\./ { sub("/.*", "", $4); print $2, $4 }'
+  fi
+}
+
+# _ferry_is_zt_iface <name> — is this interface ZeroTier's? ZeroTier names its taps
+# zt* (Linux, older macOS) or feth<N> (macOS 1.6+, a fake-ethernet pair). Set
+# FERRY_ZT_IFACE to an exact name when something else on the machine uses feth.
+_ferry_is_zt_iface() {
+  local name="$1"
+  if [[ -n "${FERRY_ZT_IFACE:-}" ]]; then
+    [[ "$name" == "$FERRY_ZT_IFACE" ]]
+    return
+  fi
+  [[ "$name" == zt* || "$name" == feth<-> ]]
+}
+
+_ferry_is_rfc1918() {
+  [[ "$1" == 192.168.* || "$1" == 10.* || "$1" == 172.1[6-9].* || "$1" == 172.2[0-9].* || "$1" == 172.3[0-1].* ]]
+}
+
+_ferry_is_ipv4() {
+  python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$1" 2>/dev/null
+}
+
+# detect_zerotier_ip — the first IPv4 on a ZeroTier interface; rc 1 when there is none.
+detect_zerotier_ip() {
+  local ifc ip
+  while read -r ifc ip; do
+    [[ -n "$ip" ]] || continue
+    if _ferry_is_zt_iface "$ifc"; then
+      echo "$ip"
+      return 0
+    fi
+  done < <(_ferry_ipv4_by_iface)
+  return 1
+}
+
+# detect_lan_only_ip — the first private (RFC 1918) IPv4 that is a real LAN: not on
+# ZeroTier, a VM bridge (bridge*, vmnet*) or a VPN tunnel (utun*). rc 1 when none.
+detect_lan_only_ip() {
+  local ifc ip
+  while read -r ifc ip; do
+    [[ -n "$ip" ]] || continue
+    _ferry_is_zt_iface "$ifc" && continue
+    [[ "$ifc" == bridge* || "$ifc" == vmnet* || "$ifc" == utun* ]] && continue
+    if _ferry_is_rfc1918 "$ip"; then
+      echo "$ip"
+      return 0
+    fi
+  done < <(_ferry_ipv4_by_iface)
+  return 1
+}
+
+# The address ferry tells a phone or tablet to dial (the Blink line in `ferry status`).
+# auto (default) = detect_lan_ip, unchanged; lan / zerotier pick that network on
+# purpose; anything else must be a literal IPv4. Set with `ferry advertise`, or
+# per run with FERRY_ADVERTISE or `ferry status --advertise`.
+ADVERTISE_FILE="$HOME/.config/ferry/advertise"
+
+# _ferry_advertise_choice [override] — print the active choice word or IP.
+_ferry_advertise_choice() {
+  local c="${1:-${FERRY_ADVERTISE:-}}"
+  if [[ -z "$c" && -f "$ADVERTISE_FILE" ]]; then
+    c="$(head -n 1 "$ADVERTISE_FILE" 2>/dev/null | tr -d '[:space:]')"
+  fi
+  echo "${c:-auto}"
+}
+
+# _ferry_resolve_addr <auto|lan|zerotier|IPv4> — print the IPv4 it means right now.
+# rc 1 with the reason on stdout when it cannot be resolved. Never falls back from
+# zerotier to the LAN: a phone off the LAN cannot use a LAN address.
+_ferry_resolve_addr() {
+  local c="$1" ip=""
+  case "$c" in
+    auto|"")
+      ip="$(detect_lan_ip)"
+      [[ -n "$ip" && "$ip" != "Unknown-IP" ]] || { echo "no IPv4 address found"; return 1; } ;;
+    lan)
+      ip="$(detect_lan_only_ip)" || { echo "no LAN address (a private IPv4 that is not ZeroTier, a VM bridge or a tunnel)"; return 1; } ;;
+    zerotier|zt)
+      ip="$(detect_zerotier_ip)" || { echo "no ZeroTier address (no zt* or feth<N> interface with an IPv4; is ZeroTier joined? FERRY_ZT_IFACE names a custom one)"; return 1; } ;;
+    0.0.0.0)
+      ip="0.0.0.0" ;;
+    *)
+      if _ferry_is_ipv4 "$c"; then
+        ip="$c"
+      else
+        echo "'$c' is not auto, lan, zerotier or an IPv4 address"
+        return 1
+      fi ;;
+  esac
+  echo "$ip"
+}
+
+# advertise_ip [override] — the address to hand a phone, per _ferry_advertise_choice.
+advertise_ip() {
+  _ferry_resolve_addr "$(_ferry_advertise_choice "${1:-}")"
+}
+
 # detect_mdns_name — this host's advertised .local name, lowercased.
 #   macOS: scutil --get LocalHostName + ".local".
 #   Linux: <hostname -s> + ".local" (avahi advertises <hostname>.local).
@@ -328,6 +438,9 @@ HQ_LOG="$HOME/.config/ferry/client_logs.txt"
 RELAY_TOKEN_FILE="$HOME/.config/ferry/relay-token"
 RELAY_STATE_FILE="$HOME/.config/ferry/relay-published.json"
 RELAY_LOG="$LOG_DIR/relay-$RELAY_PORT.log"
+# The relay's remembered --bind list (symbolic: lan,zerotier stays lan,zerotier and is
+# resolved at each start). Absent = 0.0.0.0, every interface.
+RELAY_BIND_FILE="$HOME/.config/ferry/relay-bind"
 
 # `ferry expose-tmux` without Remote Login: the client runs its OWN sshd as an
 # ordinary user (no sudo) on a free high port, and trusts only the host's ferry
@@ -424,6 +537,7 @@ Commands:
                        route config); the GPU lanes stay warm. The fast path for
                        editing ~/.config/ferry/litellm.yaml.
   status             [Dual] Show server listeners, active models, and client test commands
+                       [--advertise auto|lan|zerotier|IPv4] picks the Blink/iOS ssh line address
   update             [Dual] Catch this machine up. Detects host vs client from
                        ~/.config/ferry/client.json and runs that role's reset:
                        a host rebuilds from its checkout, a client re-pulls
@@ -446,7 +560,10 @@ Commands:
                        ferry inbox [-n N] [-f] [--all] [--path]
   relay              [Host] Accept reverse-expose registrations so a client can
                        publish one of ITS local ports through this host
-                       ferry relay [--port P] [--bind ADDR] [--token] [--foreground]
+                       ferry relay [--port P] [--bind LIST] [--token] [--foreground]
+                       --bind LIST: comma-separated IPv4s, lan, zerotier (e.g. lan,zerotier); remembered
+  advertise          [Host] Which address 'ferry status' hands a phone for its ssh line
+                       ferry advertise [auto|lan|zerotier|IPv4]
   autostart          [Host] Survive a reboot: install a launchd LaunchAgent that runs
                        'ferry boot' at login (endpoint, share server, relay)
                        ferry autostart install [--quiet] [--dry-run] | uninstall | status
@@ -462,6 +579,8 @@ Commands:
                        the system one on 22 if Remote Login is on, else a no-sudo sshd of
                        its own that trusts only the host's ferry key
                        ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]
+  tmux-key           [Client] Trust another ssh key (a phone's Blink key) for expose-tmux's sshd
+                       ferry tmux-key add <pubkey|file|-> [--name N] [--system] | list | revoke <name|fp|key>
   env                [Client] Emit shell exports so downloads route via the host proxy
                        eval "\$(ferry env --host H)"  [--proxy-port P] [--hf-port P2] [--write]
   opencode           [Client] Auto-wire opencode to route through the host (detects served models)
@@ -2023,6 +2142,20 @@ _ferry_port_holder() {
 }
 
 cmd_status() {
+  local adv_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --advertise)
+        if [[ $# -lt 2 ]]; then echo "Error: --advertise needs auto, lan, zerotier or an IPv4"; exit 1; fi
+        adv_override="$2"; shift 2 ;;
+      -h|--help)
+        echo "Usage: ferry status [--advertise auto|lan|zerotier|IPv4]"
+        echo "  --advertise X  which address the Blink/iOS ssh lines use, for this run only"
+        echo "                 (the saved choice is 'ferry advertise'; now: $(_ferry_advertise_choice))"
+        return 0 ;;
+      *) echo "Unknown option for 'ferry status': $1"; exit 1 ;;
+    esac
+  done
   _ferry_colors
   if (( CLIENT_MODE )); then
     echo "================================================================="
@@ -2066,6 +2199,13 @@ cmd_status() {
   echo "================================================================="
   echo "Host mDNS Domain:    http://$MDNS_NAME"
   echo "Host active LAN IP:  http://$LAN_IP"
+  local _adv_hdr _adv_hdr_rc=0
+  _adv_hdr="$(advertise_ip "$adv_override")" || _adv_hdr_rc=$?
+  if (( _adv_hdr_rc == 0 )); then
+    echo "Phone address:       $_adv_hdr  ($(_ferry_advertise_choice "$adv_override"); 'ferry advertise' changes it)"
+  else
+    echo "Phone address:       ${C_YELLOW}unresolved${C_RESET} ($(_ferry_advertise_choice "$adv_override"): $_adv_hdr)"
+  fi
   echo "================================================================="
 
   # Check active ports. $PORT is the client-facing door; the three lane ports are
@@ -2187,7 +2327,8 @@ try:
     for port, info in sorted(pub.items(), key=lambda kv: int(kv[0])):
         label = f" ({info['label']})" if info.get("label") else ""
         kind = info.get("kind", "tcp")
-        print(f"    Published {info.get('bind', '?')}:{port} [{kind}] for {info.get('client', '?')}{label}"
+        binds = info.get("binds") if isinstance(info.get("binds"), list) else [info.get("bind", "?")]
+        print(f"    Published {','.join(str(b) for b in binds)}:{port} [{kind}] for {info.get('client', '?')}{label}"
               f"  since {info.get('since', '?')}")
 except Exception:
     sys.exit(0)
@@ -2229,8 +2370,14 @@ PYEOF
       echo "    tmux client list skipped: $RELAY_STATE_FILE is stale (relay is down, start it with: ferry relay)"
     fi
   elif [[ -f "$RELAY_STATE_FILE" ]]; then
-    python3 - "$RELAY_STATE_FILE" <<'PYEOF' || true
-import json, sys
+    # The Blink/iOS line dials an IP (a .local name does not resolve over ZeroTier
+    # on iOS), the one `ferry advertise` chose. rc 1 = it could not be resolved.
+    local _adv_choice _adv_ip _adv_rc=0
+    _adv_choice="$(_ferry_advertise_choice "$adv_override")"
+    _adv_ip="$(_ferry_resolve_addr "$_adv_choice")" || _adv_rc=$?
+    python3 - "$RELAY_STATE_FILE" "$_adv_choice" "$_adv_ip" "$_adv_rc" <<'PYEOF' || true
+import json, re, shlex, sys
+choice, adv_ip, adv_rc = sys.argv[2], sys.argv[3], sys.argv[4]
 try:
     pub = json.load(open(sys.argv[1]))
     if not isinstance(pub, dict):
@@ -2239,9 +2386,22 @@ try:
              if str(p).isascii() and str(p).isdigit() and isinstance(i, dict) and i.get("kind") == "tmux"}
     if seats:
         print(">>> tmux clients (ssh through the relay):")
+        if adv_rc != "0":
+            print(f"    (no phone line: advertise '{choice}' does not resolve: {adv_ip}; see 'ferry advertise')")
     for port, info in sorted(seats.items(), key=lambda kv: int(kv[0])):
         who = info.get("label") or port
         print(f"    ferry tmux {who}    (port {port}, {info.get('client', '?')})")
+        if adv_rc != "0":
+            continue
+        binds = info.get("binds") if isinstance(info.get("binds"), list) else [info.get("bind") or "0.0.0.0"]
+        user = info.get("user") or ""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", user) or user.startswith("-"):
+            user = "<user>"
+        if "0.0.0.0" in binds or adv_ip in binds:
+            print(f"      Blink/iOS ({choice}):  ssh -p {port} {user}@{adv_ip}")
+        else:
+            print(f"      Blink/iOS: none; the relay binds {','.join(map(str, binds))}, not {adv_ip} ({choice})."
+                  f" Add it: ferry relay --bind ...")
 except Exception:
     sys.exit(0)
 PYEOF
@@ -2783,16 +2943,20 @@ cmd_relay() {
     exit 1
   fi
 
-  local relay_port="$RELAY_PORT" bind_addr="0.0.0.0" foreground=0 show_token=0
+  local relay_port="$RELAY_PORT" bind_addr="" bind_given=0 foreground=0 show_token=0
   # Default, not empty: a hand-run `ferry relay --foreground` should be just as
   # killable by `ferry down` as a backgrounded one.
   local marker="ferry-relay-marker"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --port)       relay_port="$2"; shift 2 ;;
-      --bind)       bind_addr="$2"; shift 2 ;;
+      --bind)       if [[ $# -lt 2 ]]; then echo "Error: --bind needs an address list"; exit 1; fi
+                    bind_addr="$2"; bind_given=1; shift 2 ;;
       --foreground) foreground=1; shift ;;
       --token)      show_token=1; shift ;;
+      # Internal: the background launch hands its RESOLVED list to the foreground
+      # child, which must not overwrite the remembered (symbolic) choice.
+      --resolved-bind) bind_addr="$2"; bind_given=2; shift 2 ;;
       # Sentinel carried into the SERVER's argv so `ferry down` can find it; the
       # same trick cmd_share uses. It must ride on the process that actually holds
       # the port, which is why the python is exec'd below rather than spawned.
@@ -2800,8 +2964,12 @@ cmd_relay() {
       -h|--help)
         echo "Usage: ferry relay [--port P] [--bind ADDR] [--foreground] [--token]"
         echo "  --port P      control port clients dial [default: $RELAY_PORT]"
-        echo "  --bind ADDR   what published ports bind to [default: 0.0.0.0, i.e. the LAN]"
+        echo "  --bind LIST   what published ports bind to, comma-separated [default: 0.0.0.0, every interface]"
+        echo "                  each entry: an IPv4, lan (this host's LAN address) or zerotier (its ZeroTier one),"
+        echo "                  resolved at each start: --bind lan,zerotier serves the LAN and a ZeroTier phone only"
         echo "                  --bind 127.0.0.1 keeps an exposure on this machine only"
+        echo "                  remembered in ~/.config/ferry/relay-bind (so 'ferry boot' reuses it);"
+        echo "                  --bind default forgets it"
         echo "  --foreground  run in this terminal instead of the background"
         echo "  --token       print the shared token and exit"
         echo "Stop it with 'ferry down'."
@@ -2823,6 +2991,39 @@ cmd_relay() {
   if (( show_token )); then
     echo "$token"
     return 0
+  fi
+
+  # Which addresses published ports bind to. An explicit --bind is remembered, so
+  # 'ferry boot' (which runs a bare 'ferry relay') brings the same choice back.
+  if (( bind_given == 1 )); then
+    if [[ "$bind_addr" == "default" ]]; then
+      rm -f "$RELAY_BIND_FILE"
+      bind_addr=""
+    else
+      local _berr _brc=0
+      _berr="$(_relay_bind_resolve "$bind_addr" 2>&1 >/dev/null)" || _brc=$?
+      if (( _brc == 2 )); then
+        echo "Error: --bind: $_berr"
+        exit 1
+      fi
+      print -r -- "$bind_addr" > "$RELAY_BIND_FILE"
+    fi
+  elif (( bind_given == 0 )) && [[ -f "$RELAY_BIND_FILE" ]]; then
+    bind_addr="$(head -n 1 "$RELAY_BIND_FILE" | tr -d '[:space:]')"
+  fi
+  [[ -n "$bind_addr" ]] || bind_addr="0.0.0.0"
+  local bind_spec="$bind_addr"
+  if (( bind_given != 2 )); then
+    local _brc=0
+    bind_addr="$(_relay_bind_resolve "$bind_spec")" || _brc=$?
+    if (( _brc == 2 )) || [[ -z "$bind_addr" ]]; then
+      echo "Error: none of the bind addresses '$bind_spec' resolve on this host:"
+      _relay_bind_resolve "$bind_spec" 2>&1 >/dev/null | sed 's/^/       /'
+      exit 1
+    fi
+    if (( _brc == 1 )); then
+      _relay_bind_resolve "$bind_spec" 2>&1 >/dev/null | sed 's/^/WARNING: skipping /'
+    fi
   fi
 
   # The host's tmux key: the one identity `ferry tmux` offers, and the only key a
@@ -2859,7 +3060,9 @@ cmd_relay() {
     echo "                    LLM-FERRY REVERSE RELAY"
     echo "================================================================="
     echo "Control port:   $relay_port   (clients dial this, outbound)"
-    echo "Published ports bind to: $bind_addr"
+    local _bind_note=""
+    [[ "$bind_spec" != "$bind_addr" ]] && _bind_note="  (from: $bind_spec)"
+    echo "Published ports bind to: ${bind_addr//,/, }$_bind_note"
     echo "Log:            $RELAY_LOG"
     echo "================================================================="
     echo ">>> On the client, publish a local service through this host:"
@@ -2873,7 +3076,7 @@ cmd_relay() {
     _ferry_reset_log "$RELAY_LOG"
     # Re-invoke this same script in --foreground rather than duplicating the
     # server: one implementation, one heredoc, and the sentinel lands in argv.
-    nohup "$FERRY_BIN_PATH" relay --foreground --port "$relay_port" --bind "$bind_addr" \
+    nohup "$FERRY_BIN_PATH" relay --foreground --port "$relay_port" --resolved-bind "$bind_addr" \
       --marker ferry-relay-marker > "$RELAY_LOG" 2>&1 & disown
     sleep 1
     if lsof -nP -iTCP:"$relay_port" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -2898,6 +3101,9 @@ import hmac, json, os, re, socket, sys, threading, time
 port, bind_addr, token_file, state_file, reserved_csv, tmux_pub_file = sys.argv[1:7]
 port = int(port)
 reserved = {int(p) for p in reserved_csv.split(",") if p.strip()}
+# One or more IPv4s, comma-separated (`ferry relay --bind lan,zerotier`, resolved by
+# the shell). Each published port gets one listener per address.
+bind_addrs = [a.strip() for a in bind_addr.split(",") if a.strip()] or ["0.0.0.0"]
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -2930,6 +3136,7 @@ def send_json(sock, obj):
 # --- shared state -----------------------------------------------------------
 pending = {}                       # conn id -> public socket awaiting its data conn
 pending_lock = threading.Lock()
+next_cid = [0]                     # guarded by pending_lock
 published = {}                     # public port -> what `ferry status` reports
 published_lock = threading.Lock()
 
@@ -2999,20 +3206,35 @@ def serve_registration(ctrl, addr, req):
                          "error": f"port {public_port} belongs to ferry itself; pick another"})
         return
 
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        listener.bind((bind_addr, public_port))
-        listener.listen(64)
-    except OSError as e:
-        send_json(ctrl, {"ok": False, "error": f"cannot bind {bind_addr}:{public_port} ({e})"})
-        close_quietly(listener)
+    # One listener per bind address. An address that cannot be bound right now (a
+    # ZeroTier interface that went away since the relay started) is skipped and
+    # logged; the registration fails only when NONE binds.
+    listeners, bound, errors = [], [], []
+    for a in bind_addrs:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind((a, public_port))
+            listener.listen(64)
+        except OSError as e:
+            errors.append(f"cannot bind {a}:{public_port} ({e})")
+            close_quietly(listener)
+            continue
+        listeners.append(listener)
+        bound.append(a)
+    if not listeners:
+        send_json(ctrl, {"ok": False, "error": "; ".join(errors)})
         return
+    for err in errors:
+        log(f"{err}; serving port {public_port} on {', '.join(bound)} only")
+    bind_str = bound[0]
 
-    send_json(ctrl, {"ok": True, "public_port": public_port, "bind": bind_addr})
+    # "bind" stays one address (what older readers parse); "binds" lists them all.
+    send_json(ctrl, {"ok": True, "public_port": public_port, "bind": bind_str, "binds": bound})
     with published_lock:
         published[public_port] = {"client": addr[0], "label": label, "kind": kind,
-                                  "since": time.strftime("%Y-%m-%d %H:%M:%S"), "bind": bind_addr}
+                                  "since": time.strftime("%Y-%m-%d %H:%M:%S"), "bind": bind_str,
+                                  "binds": bound}
         if user:
             published[public_port]["user"] = user
         # Set only by a client running its own no-sudo sshd: that sshd has a
@@ -3020,21 +3242,23 @@ def serve_registration(ctrl, addr, req):
         if req.get("sshd") == "user":
             published[public_port]["sshd"] = "user"
     write_state()
-    log(f"published {bind_addr}:{public_port} for {addr[0]} {('(' + label + ')') if label else ''}")
+    log(f"published {','.join(bound)}:{public_port} for {addr[0]} {('(' + label + ')') if label else ''}")
 
     ctrl_lock = threading.Lock()
     stop = threading.Event()
-    counter = [0]
 
-    def accept_loop():
+    def accept_loop(listener):
         while not stop.is_set():
             try:
                 pub, who = listener.accept()
             except OSError:
                 break
-            counter[0] += 1
-            cid = counter[0]
+            # Ids come from ONE relay-wide counter: `pending` is shared by every
+            # registration and every listener, so a per-registration count would
+            # let two of them park different sockets under the same id.
             with pending_lock:
+                next_cid[0] += 1
+                cid = next_cid[0]
                 pending[cid] = pub
             try:
                 with ctrl_lock:
@@ -3054,8 +3278,8 @@ def serve_registration(ctrl, addr, req):
             log(f"conn {cid} was never claimed by the client — dropping it")
             close_quietly(sock)
 
-    acceptor = threading.Thread(target=accept_loop, daemon=True)
-    acceptor.start()
+    for listener in listeners:
+        threading.Thread(target=accept_loop, args=(listener,), daemon=True).start()
 
     # The control connection carries nothing else from the client, so a read that
     # returns empty IS the disconnect. That is the teardown signal.
@@ -3067,7 +3291,8 @@ def serve_registration(ctrl, addr, req):
         pass
     finally:
         stop.set()
-        close_quietly(listener)
+        for listener in listeners:
+            close_quietly(listener)
         with published_lock:
             published.pop(public_port, None)
         write_state()
@@ -3076,7 +3301,7 @@ def serve_registration(ctrl, addr, req):
             pending.clear()
         for sock in orphans:
             close_quietly(sock)
-        log(f"unpublished {bind_addr}:{public_port} (client {addr[0]} disconnected)")
+        log(f"unpublished {','.join(bound)}:{public_port} (client {addr[0]} disconnected)")
 
 def handle(sock, addr):
     sock.settimeout(20)
@@ -3159,6 +3384,41 @@ finally:
         published.clear()
     write_state()
 PYEOF
+}
+
+# _relay_bind_resolve <list> — turn a comma-separated --bind list (IPv4s, lan,
+# zerotier) into the IPv4 list the relay binds, deduplicated, on stdout. 0.0.0.0
+# anywhere in it means every interface, so it alone is kept. rc 0 all resolved;
+# rc 1 some did not (each reason on stderr, the rest still printed); rc 2 a word is
+# not an address at all, or nothing resolved.
+_relay_bind_resolve() {
+  local spec="$1" item ip rc=0 any=0 bad=0
+  local -a out=()
+  for item in ${(s:,:)spec}; do
+    item="${item//[[:space:]]/}"
+    [[ -n "$item" ]] || continue
+    case "$item" in
+      lan|zerotier|zt) ;;
+      *) if ! _ferry_is_ipv4 "$item"; then
+           echo "'$item' is not an IPv4 address, lan or zerotier" >&2
+           return 2
+         fi ;;
+    esac
+    if ip="$(_ferry_resolve_addr "$item")"; then
+      any=1
+      (( ${out[(Ie)$ip]} )) || out+=("$ip")
+    else
+      echo "$item: $ip" >&2
+      bad=1
+    fi
+  done
+  (( any )) || { (( bad )) || echo "empty bind list" >&2; return 2; }
+  if (( ${out[(Ie)0.0.0.0]} )); then
+    out=(0.0.0.0)
+  fi
+  print -r -- "${(j:,:)out}"
+  (( bad )) && return 1
+  return 0
 }
 
 # _relay_token_resolve <flag-value> — print the relay token: the flag, then the
@@ -3387,7 +3647,9 @@ try:
 except OSError:
     pass
 
-print(f"    Published. Visitors reach it at {resp.get('bind')}:{resp['public_port']} on the host.",
+_binds = resp.get("binds") if isinstance(resp.get("binds"), list) else [resp.get("bind")]
+_where = ", ".join(f"{b}:{resp['public_port']}" for b in _binds)
+print(f"    Published. Visitors reach it at {_where} on the host.",
       flush=True)
 
 ctrl.settimeout(None)
@@ -4012,7 +4274,9 @@ _tmux_user_sshd_start() {
     ssh-keygen -q -t ed25519 -N '' -C "ferry-tmux-sshd" -f "$dir/hostkey" >/dev/null || return 1
     chmod 600 "$dir/hostkey"
   fi
-  print -r -- "$pubkey" > "$dir/authorized_keys"; chmod 600 "$dir/authorized_keys"
+  # The host's ferry key, plus every key `ferry tmux-key add` trusted on this machine
+  # (a phone's Blink key), written atomically: sshd reads this file on every login.
+  _tmux_keys_py render "$pubkey" || return 1
 
   # A previous run that crashed leaves its sshd behind; only kill a process that is
   # provably ours (its command line names OUR config), never whatever reused the pid.
@@ -4075,7 +4339,8 @@ cmd_expose_tmux() {
       -h|--help)
         echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token T]"
         echo "  Default: use this machine's sshd on 22 if Remote Login is on, else run a no-sudo sshd"
-        echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only, only the host's ferry key)"
+        echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only: the host's ferry key, plus"
+        echo "                 any key 'ferry tmux-key add' trusted here, e.g. a phone's)"
         echo "  --system-sshd  require the sshd on port 22 (needs Remote Login in System Settings)"
         echo "  --local PORT   publish the sshd already listening on PORT"
         echo "  --as PUBLIC    the port it is served from on the host [default: $TMUX_PORT]"
@@ -4273,9 +4538,16 @@ if dir_given:
         dir_opt = " -c " + shlex.quote(start_dir)
 
 bind = str(info.get("bind") or "")
-addr = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+binds = info.get("binds") if isinstance(info.get("binds"), list) else [bind]
+binds = [str(b or "") for b in binds] or [""]
+# Loopback when the port listens there (every interface counts); else the first
+# address it is bound to (`ferry relay --bind lan,zerotier` binds no loopback).
+if any(b in ("", "0.0.0.0", "127.0.0.1") for b in binds):
+    addr = "127.0.0.1"
+else:
+    addr = binds[0]
 if not re.fullmatch(r"[A-Za-z0-9.:-]+", addr) or addr.startswith("-"):
-    fail(f"the relay reports an unusable bind address '{bind}'", show=False)
+    fail(f"the relay reports an unusable bind address '{addr}'", show=False)
 
 # HostKeyAlias keeps known_hosts entries per client: a reused port must not
 # collide with the previous client's host key.
@@ -4323,6 +4595,363 @@ PYEOF
   local -a av
   av=( "${(@Q)${(@z)out}}" )
   exec "${av[@]}"
+}
+# ============================================================================
+# Reaching a client's tmux from a phone or tablet (Blink on iOS, over ZeroTier)
+#
+# `ferry expose-tmux` publishes a client's sshd through the host's relay, and that
+# sshd trusts the host's ferry key. A phone is a second identity: `ferry tmux-key`
+# adds its PUBLIC key to the trust list on the machine whose sshd it must reach.
+#
+#   ferry tmux-key add <pubkey|file|->  [--name N] [--system]
+#   ferry tmux-key list
+#   ferry tmux-key revoke <name|SHA256:fingerprint|pubkey>
+#
+# Where the trust lives:
+#   ~/.config/ferry/tmux-keys    the list (one "type blob ferry-tmux-key:<name>"
+#                                per line), read every time the no-sudo sshd starts
+#   tmux-sshd/authorized_keys    the no-sudo sshd's file, rewritten on every add and
+#                                revoke; sshd reads it per login, so no restart
+#   ~/.ssh/authorized_keys       only with --system (the Remote Login sshd). Each
+#                                line ferry writes ends in "ferry-tmux-key:<name>",
+#                                and revoke removes ONLY such lines; lines you wrote
+#                                yourself are never touched, even for the same key.
+#
+# `ferry advertise` picks the address a phone is told to dial (`ferry status`).
+# ============================================================================
+
+TMUX_KEYS_FILE="$HOME/.config/ferry/tmux-keys"
+
+# _tmux_keys_py <action> [args...] — the one implementation of the key store.
+_tmux_keys_py() {
+  python3 - "$TMUX_KEYS_FILE" "$TMUX_SSHD_DIR/authorized_keys" "$HOME/.ssh/authorized_keys" "$@" <<'PYEOF'
+import base64, hashlib, os, re, struct, sys
+
+store_path, sshd_ak, system_ak, action, *args = sys.argv[1:]
+MARK = "ferry-tmux-key:"
+TYPES = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+         "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com",
+         "sk-ecdsa-sha2-nistp256@openssh.com"}
+NAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
+
+def die(msg, rc=1):
+    print(f"Error: {msg}")
+    sys.exit(rc)
+
+def parse_key(text):
+    """One public key line -> (type, blob, comment). Raises ValueError on anything else."""
+    lines = [l for l in text.replace("\r", "").split("\n") if l.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"expected one public key line, got {len(lines)}")
+    parts = lines[0].strip().split(None, 2)
+    if len(parts) < 2 or parts[0] not in TYPES:
+        # An options prefix (command="...", from=...) also lands here: refused.
+        raise ValueError("not an OpenSSH public key (want e.g. 'ssh-ed25519 AAAA... name'; "
+                         "no options prefix, and not a private key)")
+    ktype, blob = parts[0], parts[1]
+    try:
+        raw = base64.b64decode(blob, validate=True)
+        (n,) = struct.unpack(">I", raw[:4])
+        inner = raw[4:4 + n].decode()
+    except Exception:
+        raise ValueError("the key's base64 does not decode")
+    if inner != ktype or len(raw) < 4 + n + 16:
+        raise ValueError(f"the key body says '{inner}', not '{ktype}'")
+    return ktype, blob, (parts[2].strip() if len(parts) > 2 else "")
+
+def fingerprint(blob):
+    d = hashlib.sha256(base64.b64decode(blob)).digest()
+    return "SHA256:" + base64.b64encode(d).decode().rstrip("=")
+
+def read_lines(path):
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+def write_atomic(path, lines):
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = os.path.join(d, f".{os.path.basename(path)}.ferry-tmp")
+    with open(tmp, "w") as f:
+        f.write("".join(l + "\n" for l in lines))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+def blob_of(line):
+    """The key blob of an authorized_keys line (options-prefixed lines included)."""
+    parts = line.split()
+    for i, p in enumerate(parts[:-1]):
+        if p in TYPES:
+            return parts[i + 1]
+    return None
+
+def marker_of(line):
+    parts = line.split()
+    return parts[-1][len(MARK):] if len(parts) >= 3 and parts[-1].startswith(MARK) else None
+
+def load_store():
+    out = []
+    for line in read_lines(store_path):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        try:
+            t, b, c = parse_key(line)
+        except ValueError:
+            continue
+        name = c[len(MARK):] if c.startswith(MARK) else c
+        out.append({"type": t, "blob": b, "name": name})
+    return out
+
+def save_store(entries):
+    write_atomic(store_path, [f"{e['type']} {e['blob']} {MARK}{e['name']}" for e in entries])
+
+def render_sshd(hostkey=None):
+    """Rewrite the no-sudo sshd's authorized_keys: its non-ferry-tmux-key lines (the
+    host's ferry key) + every stored key. Only when that sshd has been set up here,
+    or when the caller hands the host key (sshd start)."""
+    if hostkey is None:
+        if not os.path.exists(sshd_ak):
+            return False
+        base = [l for l in read_lines(sshd_ak) if l.strip() and marker_of(l) is None]
+    else:
+        base = [hostkey]
+    write_atomic(sshd_ak, base + [f"{e['type']} {e['blob']} {MARK}{e['name']}" for e in load_store()])
+    return True
+
+def system_lines():
+    return read_lines(system_ak)
+
+if action == "render":
+    render_sshd(args[0])
+    sys.exit(0)
+
+if action == "add":
+    src, name, system = None, None, False
+    words = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--name":
+            if i + 1 >= len(args):
+                die("--name needs a value")
+            name = args[i + 1]; i += 2; continue
+        if a == "--system":
+            system = True; i += 1; continue
+        words.append(a); i += 1
+    if not words:
+        die("give the public key: a file (~/.ssh/blink.pub), the key text in quotes, or - for stdin")
+    if words == ["-"]:
+        # The heredoc is python's stdin, so the shell read ours into the environment.
+        text = os.environ.get("FERRY_TMUX_KEY_STDIN", "")
+    elif len(words) == 1 and os.path.isfile(os.path.expanduser(words[0])):
+        p = os.path.expanduser(words[0])
+        if os.path.getsize(p) > 16384:
+            die(f"{p} is too big to be a public key")
+        text = open(p).read()
+        if "PRIVATE KEY" in text:
+            die(f"{p} is a PRIVATE key. Give the .pub file (Blink: Keys > your key > Copy Public Key)")
+    else:
+        text = " ".join(words)   # an unquoted `add ssh-ed25519 AAAA... name` arrives as words
+    try:
+        ktype, blob, comment = parse_key(text)
+    except ValueError as e:
+        die(str(e))
+    if comment.startswith(MARK):
+        comment = comment[len(MARK):]
+    if name is None:
+        name = re.sub(r"[^A-Za-z0-9._@+-]", "-", comment)[:64].strip("-") or ""
+        name = name or "key-" + re.sub(r"[^A-Za-z0-9]", "", fingerprint(blob)[7:])[:10]
+    if not NAME.fullmatch(name):
+        die(f"--name '{name}' must match [A-Za-z0-9._@+-], 1 to 64 characters")
+    fp = fingerprint(blob)
+    entries = load_store()
+    same = [e for e in entries if e["blob"] == blob]
+    clash = [e for e in entries if e["name"] == name and e["blob"] != blob]
+    if same:
+        print(f"Already trusted: {same[0]['name']} ({fp}); nothing changed in {store_path}")
+    elif clash:
+        die(f"the name '{name}' already belongs to another key ({fingerprint(clash[0]['blob'])}); "
+            "pass --name to pick another")
+    else:
+        entries.append({"type": ktype, "blob": blob, "name": name})
+        save_store(entries)
+        print(f"Trusted {name} ({ktype} {fp}) in {store_path}")
+    use = same[0]["name"] if same else name
+    if render_sshd():
+        print(f"    The no-sudo sshd's {sshd_ak} is updated; it applies to the next login, no restart.")
+    else:
+        print("    The no-sudo sshd ('ferry expose-tmux') picks it up when it next starts.")
+    if system:
+        lines = system_lines()
+        hit = [l for l in lines if blob_of(l) == blob]
+        if any(marker_of(l) is not None for l in hit):
+            print(f"    Already in {system_ak} (a ferry-tmux-key line); nothing changed there.")
+        elif hit:
+            print(f"    Already in {system_ak} on a line ferry did not write; left alone"
+                  " (revoke will not remove it either).")
+        else:
+            write_atomic(system_ak, lines + [f"{ktype} {blob} {MARK}{use}"])
+            print(f"    Added to {system_ak} for the Remote Login sshd, as one line ending"
+                  f" '{MARK}{use}'.")
+    sys.exit(0)
+
+if action == "list":
+    entries = load_store()
+    sys_lines = system_lines()
+    marked_sys = {blob_of(l): marker_of(l) for l in sys_lines if marker_of(l) is not None}
+    live = {blob_of(l) for l in read_lines(sshd_ak)}
+    if not entries and not marked_sys:
+        print("No extra tmux keys trusted (the host's ferry key is always trusted by the no-sudo sshd).")
+        print("Add one: ferry tmux-key add ~/path/to/key.pub")
+        sys.exit(0)
+    print(f"{'NAME':<24} {'FINGERPRINT':<52} TRUSTED BY")
+    for e in entries:
+        where = ["no-sudo sshd" + ("" if e["blob"] in live or not os.path.exists(sshd_ak) else " (on next start)")]
+        if e["blob"] in marked_sys:
+            where.append("system sshd")
+        print(f"{e['name']:<24} {fingerprint(e['blob']):<52} {', '.join(where)}")
+    stored = {e["blob"] for e in entries}
+    for b, n in marked_sys.items():
+        if b not in stored and b:
+            print(f"{n:<24} {fingerprint(b):<52} system sshd only")
+    sys.exit(0)
+
+if action == "revoke":
+    if len(args) == 0:
+        die("revoke what? a name, a SHA256: fingerprint, or the public key")
+    target = " ".join(args).strip()
+    tblob = None
+    if os.path.isfile(os.path.expanduser(target)):
+        target = open(os.path.expanduser(target)).read().strip()
+    try:
+        tblob = parse_key(target)[1]
+    except ValueError:
+        pass
+
+    def matches(blob, name):
+        return blob == tblob or name == target or fingerprint(blob) == target
+
+    entries = load_store()
+    keep = [e for e in entries if not matches(e["blob"], e["name"])]
+    gone = [e for e in entries if matches(e["blob"], e["name"])]
+    blobs = {e["blob"] for e in gone}
+    sys_lines = system_lines()
+    sys_keep, sys_gone, sys_foreign = [], [], []
+    for l in sys_lines:
+        b, m = blob_of(l), marker_of(l)
+        if b is None:
+            sys_keep.append(l)
+            continue
+        if m is not None and (b in blobs or matches(b, m)):
+            sys_gone.append(l)
+            blobs.add(b)
+            continue
+        if m is None and b in blobs:
+            sys_foreign.append(l)
+        sys_keep.append(l)
+    if not gone and not sys_gone:
+        die(f"no ferry tmux key matches '{target}' (see 'ferry tmux-key list')")
+    if gone:
+        save_store(keep)
+    for e in gone:
+        print(f"Revoked {e['name']} ({fingerprint(e['blob'])}) from {store_path}")
+    if render_sshd():
+        print(f"    The no-sudo sshd's {sshd_ak} is updated: new logins with it are refused now."
+              " An ssh session already open stays open until it ends.")
+    if sys_gone:
+        write_atomic(system_ak, sys_keep)
+        print(f"    Removed {len(sys_gone)} ferry-tmux-key line(s) from {system_ak}.")
+    if sys_foreign:
+        print(f"    NOTE: {system_ak} still holds this key on {len(sys_foreign)} line(s) ferry did not"
+              " write; remove those yourself if it should be refused there too.")
+    sys.exit(0)
+
+die(f"unknown action '{action}'")
+PYEOF
+}
+
+cmd_tmux_key() {
+  local action="${1:-}"
+  [[ $# -gt 0 ]] && shift
+  case "$action" in
+    add|list|revoke)
+      local rc=0 _stdin=""
+      if [[ "$action" == add && "${@[(Ie)-]}" -gt 0 ]]; then
+        _stdin="$(head -c 16384)"
+      fi
+      FERRY_TMUX_KEY_STDIN="$_stdin" _tmux_keys_py "$action" "$@" || rc=$?
+      return $rc ;;
+    ""|-h|--help|help)
+      echo "Usage: ferry tmux-key add <pubkey-file | \"ssh-ed25519 AAAA... name\" | -> [--name N] [--system]"
+      echo "       ferry tmux-key list"
+      echo "       ferry tmux-key revoke <name | SHA256:fingerprint | pubkey>"
+      echo "Run it on the machine whose sshd the key must reach (the CLIENT that runs 'ferry expose-tmux')."
+      echo "  add       trust another key (a phone's Blink key) besides the host's ferry key. Kept in"
+      echo "            $TMUX_KEYS_FILE; the no-sudo sshd applies it at once, and on every start"
+      echo "  --name N  a label for list/revoke [default: the key's comment]"
+      echo "  --system  also add it to ~/.ssh/authorized_keys for the Remote Login sshd, as one line"
+      echo "            ending 'ferry-tmux-key:<name>' (revoke removes only lines with that marker)"
+      echo "  list      the trusted keys and which sshd trusts each"
+      echo "  revoke    stop trusting a key: new logins are refused at once; open sessions stay"
+      echo "The phone then dials the host: 'ferry status' on the host prints the ssh line."
+      [[ -z "$action" ]] && return 1
+      return 0 ;;
+    *) echo "Unknown 'ferry tmux-key' action: $action (add, list or revoke)"; exit 1 ;;
+  esac
+}
+
+# cmd_advertise — show or save which address the phone lines in `ferry status` use.
+cmd_advertise() {
+  local choice="${1:-}"
+  case "$choice" in
+    -h|--help)
+      echo "Usage: ferry advertise [auto | lan | zerotier | <IPv4>]"
+      echo "  Which host address 'ferry status' hands a phone (the Blink/iOS ssh line)."
+      echo "  auto      the first private address, the same one 'Host active LAN IP' shows [default]"
+      echo "  lan       this host's LAN address, never ZeroTier, a VM bridge or a tunnel"
+      echo "  zerotier  its ZeroTier address (a zt* or feth<N> interface; FERRY_ZT_IFACE names another)"
+      echo "  <IPv4>    exactly that address"
+      echo "  With no argument: print the saved choice and what it resolves to now."
+      echo "  Saved in $ADVERTISE_FILE; FERRY_ADVERTISE or 'ferry status --advertise X' override it per run."
+      return 0 ;;
+    "")
+      local c ip rc=0
+      c="$(_ferry_advertise_choice)"
+      ip="$(_ferry_resolve_addr "$c")" || rc=$?
+      if (( rc == 0 )); then
+        echo "advertise: $c -> $ip"
+      else
+        echo "advertise: $c -> unresolved ($ip)"
+      fi
+      local z l
+      z="$(detect_zerotier_ip)" || z="none"
+      l="$(detect_lan_only_ip)" || l="none"
+      echo "  lan: $l   zerotier: $z"
+      return $rc ;;
+  esac
+  if [[ "$choice" == "0.0.0.0" ]]; then
+    echo "Error: 0.0.0.0 is not an address a phone can dial"
+    exit 1
+  fi
+  local ip rc=0
+  ip="$(_ferry_resolve_addr "$choice")" || rc=$?
+  if (( rc != 0 )) && [[ "$choice" != lan && "$choice" != zerotier && "$choice" != zt ]]; then
+    echo "Error: $ip"
+    exit 1
+  fi
+  mkdir -p "${ADVERTISE_FILE:h}"
+  if [[ "$choice" == "auto" ]]; then
+    rm -f "$ADVERTISE_FILE"
+  else
+    print -r -- "$choice" > "$ADVERTISE_FILE"
+  fi
+  if (( rc == 0 )); then
+    echo "advertise: $choice -> $ip  (saved; 'ferry status' uses it)"
+  else
+    echo "advertise: $choice saved, but it does not resolve right now: $ip"
+  fi
 }
 # ----------------- FERRY TRANSFER COMMANDS -----------------
 
@@ -12440,7 +13069,9 @@ case "$COMMAND" in
   up)            cmd_up "$@" ;;
   down)          cmd_down "$@" ;;
   reload)        cmd_reload ;;
-  status)        cmd_status ;;
+  status)        cmd_status "$@" ;;
+  advertise)     cmd_advertise "$@" ;;
+  tmux-key)      cmd_tmux_key "$@" ;;
   share)         cmd_share ;;
   msg)           cmd_msg "$@" ;;
   log)           cmd_log ;;

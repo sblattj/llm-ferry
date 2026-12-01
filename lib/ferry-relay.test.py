@@ -1159,6 +1159,29 @@ class ExposeReconnectTest(RelayTest):
         with socket.create_connection(("127.0.0.1", self.public_port), timeout=10) as s:
             self.assertTrue(s.recv(8).startswith(b"SSH-"))
 
+    def test_expose_tmux_user_sshd_waits_for_a_relay_that_is_not_up_yet(self):
+        # --user-sshd asks the relay for the host key BEFORE the tunnel starts; that
+        # first dial must wait too, or a login agent exits when the host is not up yet.
+        if not (shutil.which("tmux") and os.path.exists("/usr/sbin/sshd")):
+            self.skipTest("tmux or sshd is not installed here")
+        self.run_ferry("relay", "--token")
+        p = self.ferry("expose-tmux", "--user-sshd", "--host", "127.0.0.1", "--port", str(self.relay_port),
+                       "--as", str(self.public_port), "--token-file",
+                       os.path.join(self.home, ".config", "ferry", "relay-token"))
+        time.sleep(4)
+        self.assertIsNone(p.poll(), "expose-tmux --user-sshd gave up on a relay that was not up yet")
+        self.start_relay()
+        self.wait_until(lambda: self.state().get(str(self.public_port), {}).get("sshd") == "user",
+                        "the relay to list the user-sshd entry", deadline=40)
+        pidfile = os.path.join(self.home, ".config", "ferry", "tmux-sshd", "sshd.pid")
+        self.addCleanup(lambda: os.path.exists(pidfile) and self._kill_pidfile(pidfile))
+
+    def _kill_pidfile(self, path):
+        try:
+            os.kill(int(open(path).read().strip()), 9)
+        except (OSError, ValueError):
+            pass
+
     def test_expose_tmux_no_reconnect_exits_at_the_drop(self):
         if not shutil.which("tmux"):
             self.skipTest("tmux is not installed here")

@@ -4318,10 +4318,14 @@ _free_port() {
 # _tmux_fetch_hostkey <host> <relay-port> <token> — print the host's ferry tmux
 # public key, asked of the relay with a token-authenticated {"op":"hostkey"}.
 # rc 0 key on stdout; rc 1 anything else, with the reason on stdout.
+# With reconnect on (expose-tmux's default, read from the caller's $expose_reconnect),
+# an unreachable relay is waited for with the same backoff as the tunnel itself, so a
+# login agent that starts before the host is reachable does not exit; progress goes to
+# stderr because stdout is the key.
 _tmux_fetch_hostkey() {
   # The token goes through the environment: argv is visible to every user via ps.
-  FERRY_HOSTKEY_TOKEN="$3" python3 - "$1" "$2" <<'PYEOF'
-import json, os, socket, sys
+  FERRY_HOSTKEY_TOKEN="$3" FERRY_HOSTKEY_RETRY="${expose_reconnect:-0}" python3 - "$1" "$2" <<'PYEOF'
+import json, os, socket, sys, time
 
 host, port = sys.argv[1], int(sys.argv[2])
 token = os.environ.pop("FERRY_HOSTKEY_TOKEN", "")
@@ -4337,12 +4341,22 @@ def read_line(sock, limit=8192):
         buf += b
     return None
 
-try:
-    s = socket.create_connection((host, port), timeout=10)
-except OSError as e:
-    print(f"Error: cannot reach the relay at {host}:{port} ({e})")
-    print("       Is 'ferry relay' running on the host?")
-    sys.exit(1)
+retry = os.environ.pop("FERRY_HOSTKEY_RETRY", "0") == "1"
+attempt = 0
+while True:
+    try:
+        s = socket.create_connection((host, port), timeout=10)
+        break
+    except OSError as e:
+        if not retry:
+            print(f"Error: cannot reach the relay at {host}:{port} ({e})")
+            print("       Is 'ferry relay' running on the host?")
+            sys.exit(1)
+        attempt += 1
+        delay = min(60, 2 ** min(attempt, 6))
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] cannot reach the relay at {host}:{port} ({e}); "
+              f"retrying in {delay} s (attempt {attempt}).", file=sys.stderr, flush=True)
+        time.sleep(delay)
 with s:
     s.settimeout(10)
     try:

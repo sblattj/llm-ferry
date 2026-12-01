@@ -571,14 +571,14 @@ Commands:
                        ferry boot [--dry-run]
   expose <port>      [Client] Publish 127.0.0.1:<port> from the host, dialling only
                        outbound — for a laptop that cannot accept inbound at all
-                       ferry expose <port> [--as PUBLIC] [--host H] [--token -]
+                       ferry expose <port> [--as PUBLIC] [--host H] [--reconnect] [--token -]
   expose-vnc         [Client] Publish this machine's VNC server (5900) through the host,
                        tagged so 'ferry serve-vnc' can show it in a browser
                        ferry expose-vnc [--local PORT] [--as PUBLIC] [--host H] [--port P] [--token -]
   expose-tmux        [Client] Publish an sshd through the host so the host can tmux in:
                        the system one on 22 if Remote Login is on, else a no-sudo sshd of
                        its own that trusts only the host's ferry key
-                       ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--token -]
+                       ferry expose-tmux [--user-sshd|--system-sshd|--local PORT] [--as PUBLIC] [--host H] [--port P] [--no-reconnect] [--token -]
   tmux-key           [Client] Trust another ssh key (a phone's Blink key) for expose-tmux's sshd
                        ferry tmux-key add <pubkey|file|-> [--name N] [--system] | list | revoke <name|fp|key>
   env                [Client] Emit shell exports so downloads route via the host proxy
@@ -3472,17 +3472,21 @@ _relay_token_resolve() {
 # closes its lid stops publishing instead of leaving a port open on the host.
 cmd_expose() {
   local local_port="" public_port="" host="${CLIENT_HOST:-}" relay_port="$RELAY_PORT" token=""
+  # expose-tmux sets expose_reconnect=1 (its default); a plain expose stays one-shot unless asked.
+  local reconnect="${expose_reconnect:-0}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --as)    public_port="$2"; shift 2 ;;
       --host)  host="$2"; shift 2 ;;
       --port)  relay_port="$2"; shift 2 ;;
+      --reconnect)    reconnect=1; shift ;;
+      --no-reconnect) reconnect=0; shift ;;
       --token|--token-file)
         if [[ $# -lt 2 ]]; then echo "Error: $1 needs a value ('--token -' prompts for it)"; exit 1; fi
         token="$(_relay_token_from_arg "$1" "$2")" || exit 1
         shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
+        echo "Usage: ferry expose <local-port> [--as PUBLIC] [--host H] [--port P] [--reconnect] [--token - | --token-file PATH]"
         echo "  <local-port>  the port on THIS machine to publish (dialled as 127.0.0.1)"
         echo "  --as PUBLIC   the port it is served from on the host [default: same number]"
         echo "  --host H      the ferry host [default: the client profile's host]"
@@ -3491,6 +3495,10 @@ cmd_expose() {
         echo "                  echo, or read it from a pipe; saved to ~/.config/ferry/relay-token"
         echo "                  after a successful run, so later runs need no flag"
         echo "  --token-file PATH  read the token from PATH instead"
+        echo "  --reconnect   when the tunnel drops (network change, host restart, sleep), dial again with"
+        echo "                  backoff (2 s doubling to 60 s) instead of exiting; a bad token still exits."
+        echo "                  Also retries an unreachable relay at start, so a login agent can run it"
+        echo "  --no-reconnect  exit at the first drop (the default for 'ferry expose')"
         echo "  --token T     the token itself (discouraged: it lands in shell history and ps)"
         echo "  FERRY_RELAY_TOKEN in the environment is used when no flag is given"
         echo "Runs in the foreground — Ctrl-C stops publishing."
@@ -3538,10 +3546,11 @@ cmd_expose() {
   # over that; anything supervising ferry by pid does not.
   # The token rides in the environment, not argv: argv is readable by every user
   # through ps, the environment only by this user.
-  FERRY_EXPOSE_TOKEN="$token" exec python3 - "$host" "$relay_port" "$local_port" "$public_port" "-" "$RELAY_TOKEN_FILE" "$(hostname -s 2>/dev/null || echo client)" "${kind:-tcp}" "${expose_sshd:-}" "${expose_companion_pid:-}" <<'PYEOF'
+  FERRY_EXPOSE_TOKEN="$token" exec python3 - "$host" "$relay_port" "$local_port" "$public_port" "-" "$RELAY_TOKEN_FILE" "$(hostname -s 2>/dev/null || echo client)" "${kind:-tcp}" "${expose_sshd:-}" "${expose_companion_pid:-}" "$reconnect" <<'PYEOF'
 import atexit, json, os, signal, socket, sys, threading, time
 
-host, relay_port, local_port, public_port, token, token_file, label, kind, sshd_mode, companion = sys.argv[1:11]
+host, relay_port, local_port, public_port, token, token_file, label, kind, sshd_mode, companion, reconnect = sys.argv[1:12]
+reconnect = reconnect == "1"
 token = os.environ.pop("FERRY_EXPOSE_TOKEN", "") or token
 relay_port, local_port, public_port = int(relay_port), int(local_port), int(public_port)
 
@@ -3659,71 +3668,131 @@ def serve_one(cid):
     keepalive(data)
     splice(local, data)
 
-try:
+class Refused(Exception):
+    """The relay answered and said no. `permanent` means retrying cannot help."""
+    def __init__(self, msg, permanent):
+        super().__init__(msg)
+        self.permanent = permanent
+
+# A refusal no retry can fix: a wrong token, or a port the relay will never publish.
+# Anything else ("cannot bind", which is what a still-live registration from before
+# a network change looks like until the relay's keepalive notices it) is retried.
+PERMANENT = ("bad token", "belongs to ferry", "out of range")
+
+def register():
+    """Dial the relay and register; returns the control socket. Raises OSError when
+    the relay is unreachable or the connection dies mid-handshake, Refused when it says no.
+    Returns (control socket, the relay's reply)."""
     ctrl = socket.create_connection((host, relay_port), timeout=10)
-except OSError as e:
-    print(f"Error: cannot reach the relay at {host}:{relay_port} ({e})")
-    print("       Is 'ferry relay' running on the host?")
-    sys.exit(1)
-
-send_json(ctrl, {"op": "register", "token": token, "public_port": public_port, "label": label, "kind": kind,
-                 "user": os.environ.get("USER", ""),
-                 **({"sshd": "user"} if sshd_mode == "user" else {})})
-reply = read_line(ctrl)
-if reply is None:
-    print("Error: the relay closed the connection during registration.")
-    sys.exit(1)
-try:
-    resp = json.loads(reply.decode())
-except ValueError:
-    print("Error: unreadable reply from the relay.")
-    sys.exit(1)
-if not resp.get("ok"):
-    print(f"Error: the relay refused the registration: {resp.get('error', 'unknown reason')}")
-    sys.exit(1)
-
-# Only now is the token known-good, so only now is it worth keeping.
-try:
-    os.makedirs(os.path.dirname(token_file), exist_ok=True)
     try:
-        with open(token_file) as f:
-            saved = f.read().strip()
+        send_json(ctrl, {"op": "register", "token": token, "public_port": public_port, "label": label,
+                         "kind": kind, "user": os.environ.get("USER", ""),
+                         **({"sshd": "user"} if sshd_mode == "user" else {})})
+        reply = read_line(ctrl)
+        if reply is None:
+            raise Refused("the relay closed the connection during registration.", False)
+        try:
+            resp = json.loads(reply.decode())
+        except ValueError:
+            raise Refused("unreadable reply from the relay.", False)
+        if not resp.get("ok"):
+            err = str(resp.get("error", "unknown reason"))
+            raise Refused(f"the relay refused the registration: {err}", any(p in err for p in PERMANENT))
+    except BaseException:
+        ctrl.close()
+        raise
+    return ctrl, resp
+
+def save_token():
+    """Only after a registration succeeded is the token known-good, so only then is it kept."""
+    try:
+        os.makedirs(os.path.dirname(token_file), exist_ok=True)
+        try:
+            with open(token_file) as f:
+                saved = f.read().strip()
+        except OSError:
+            saved = None
+        if saved != token:  # first run, or the host's token was rotated
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
+            os.chmod(token_file, 0o600)
     except OSError:
-        saved = None
-    if saved != token:  # first run, or the host's token was rotated
-        fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(token + "\n")
-        os.chmod(token_file, 0o600)
-except OSError:
-    pass
+        pass
 
-_binds = resp.get("binds") if isinstance(resp.get("binds"), list) else [resp.get("bind")]
-_where = ", ".join(f"{b}:{resp['public_port']}" for b in _binds)
-print(f"    Published. Visitors reach it at {_where} on the host.",
-      flush=True)
+def stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
 
-ctrl.settimeout(None)
-keepalive(ctrl)
-try:
+def serve_control(ctrl):
+    """Hand each {"op":"open"} to serve_one until the control connection ends.
+    Returns normally on EOF; a dead peer surfaces as OSError from the keepalive."""
+    ctrl.settimeout(None)
+    keepalive(ctrl)
     while True:
         line = read_line(ctrl)
         if line is None:
-            print("\n>>> The relay closed the tunnel (host stopped, or 'ferry down').")
-            sys.exit(1)
+            return
         try:
             msg = json.loads(line.decode())
         except ValueError:
             continue
         if msg.get("op") == "open":
             threading.Thread(target=serve_one, args=(int(msg["id"]),), daemon=True).start()
+
+# Reconnect (`--reconnect`, the default for expose-tmux): a laptop that changes
+# Wi-Fi network, sleeps, or loses the host for a while used to end this process at
+# the first dropped control connection, and the published port stayed gone until
+# somebody re-ran the command by hand. With reconnect on, every drop is followed by
+# a fresh dial and registration, backing off 2 s, 4 s ... to RETRY_MAX; the user
+# sshd companion lives on across retries. Only a permanent refusal (bad token, a
+# port the relay will never publish) or a signal ends it.
+RETRY_MAX = 60
+attempt, first = 0, True
+try:
+    while True:
+        try:
+            ctrl, resp = register()
+        except Refused as e:
+            if first and not reconnect or e.permanent:
+                print(f"Error: {e}")
+                sys.exit(1)
+            why = str(e)
+        except OSError as e:
+            if first and not reconnect:
+                print(f"Error: cannot reach the relay at {host}:{relay_port} ({e})")
+                print("       Is 'ferry relay' running on the host?")
+                sys.exit(1)
+            why = f"cannot reach the relay at {host}:{relay_port} ({e})"
+        else:
+            save_token()
+            _binds = resp.get("binds") if isinstance(resp.get("binds"), list) else [resp.get("bind")]
+            _where = ", ".join(f"{b}:{resp['public_port']}" for b in _binds)
+            if first:
+                print(f"    Published. Visitors reach it at {_where} on the host.", flush=True)
+            else:
+                print(f"[{stamp()}] Re-published at {_where} after {attempt} retr{'y' if attempt == 1 else 'ies'}.",
+                      flush=True)
+            first, attempt = False, 0
+            try:
+                serve_control(ctrl)
+                why = "the relay closed the tunnel (host stopped, 'ferry down', or the network dropped)"
+            except OSError as e:
+                why = f"the control connection failed ({e})"
+            finally:
+                try:
+                    ctrl.close()
+                except OSError:
+                    pass
+            if not reconnect:
+                print(f"\n>>> The relay closed the tunnel (host stopped, or 'ferry down').")
+                sys.exit(1)
+        first = False
+        attempt += 1
+        delay = min(RETRY_MAX, 2 ** min(attempt, 6))
+        print(f"[{stamp()}] {why}; reconnecting in {delay} s (attempt {attempt}).", flush=True)
+        time.sleep(delay)
 except KeyboardInterrupt:
     print("\n>>> Stopped publishing.")
-finally:
-    try:
-        ctrl.close()
-    except OSError:
-        pass
 PYEOF
 }
 
@@ -4377,12 +4446,16 @@ EOF
 # sshd of our own on a free high port that trusts only the host's ferry key.
 cmd_expose_tmux() {
   local local_port="" mode="" passthrough=() have_as=0 host="${CLIENT_HOST:-}" relay_port="$RELAY_PORT" token=""
+  # A tmux tunnel is meant to stay up: reconnect after a drop unless told not to.
+  local expose_reconnect=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --local)
         if [[ $# -lt 2 ]]; then echo "Error: --local needs a port number"; exit 1; fi
         local_port="$2"; shift 2 ;;
       --user-sshd)   mode="user"; shift ;;
+      --reconnect)    expose_reconnect=1; shift ;;
+      --no-reconnect) expose_reconnect=0; shift ;;
       --system-sshd) mode="system"; shift ;;
       --as) have_as=1; passthrough+=("$1"); shift
             if [[ $# -gt 0 ]]; then passthrough+=("$1"); shift; fi ;;
@@ -4395,13 +4468,15 @@ cmd_expose_tmux() {
         token="$(_relay_token_from_arg "$1" "$2")" || exit 1
         shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
+        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--no-reconnect] [--token - | --token-file PATH]"
         echo "  Default: use this machine's sshd on 22 if Remote Login is on, else run a no-sudo sshd"
         echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only: the host's ferry key, plus"
         echo "                 any key 'ferry tmux-key add' trusted here, e.g. a phone's)"
         echo "  --system-sshd  require the sshd on port 22 (needs Remote Login in System Settings)"
         echo "  --local PORT   publish the sshd already listening on PORT"
         echo "  --as PUBLIC    the port it is served from on the host [default: $TMUX_PORT]"
+        echo "  --no-reconnect exit when the tunnel drops; by default it dials the relay again with"
+        echo "                 backoff (2 s doubling to 60 s) after a network change, sleep or host restart"
         echo "  --token -      ask for the relay token with no echo (saved after the first good run;"
         echo "                 --token-file PATH reads it from a file; see 'ferry expose --help')"
         echo "  (--host/--port and the rest go to 'ferry expose'; tmux must be installed)"

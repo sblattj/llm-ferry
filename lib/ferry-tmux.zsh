@@ -198,12 +198,16 @@ EOF
 # sshd of our own on a free high port that trusts only the host's ferry key.
 cmd_expose_tmux() {
   local local_port="" mode="" passthrough=() have_as=0 host="${CLIENT_HOST:-}" relay_port="$RELAY_PORT" token=""
+  # A tmux tunnel is meant to stay up: reconnect after a drop unless told not to.
+  local expose_reconnect=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --local)
         if [[ $# -lt 2 ]]; then echo "Error: --local needs a port number"; exit 1; fi
         local_port="$2"; shift 2 ;;
       --user-sshd)   mode="user"; shift ;;
+      --reconnect)    expose_reconnect=1; shift ;;
+      --no-reconnect) expose_reconnect=0; shift ;;
       --system-sshd) mode="system"; shift ;;
       --as) have_as=1; passthrough+=("$1"); shift
             if [[ $# -gt 0 ]]; then passthrough+=("$1"); shift; fi ;;
@@ -216,13 +220,15 @@ cmd_expose_tmux() {
         token="$(_relay_token_from_arg "$1" "$2")" || exit 1
         shift 2 ;;
       -h|--help)
-        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--token - | --token-file PATH]"
+        echo "Usage: ferry expose-tmux [--user-sshd | --system-sshd | --local PORT] [--as PUBLIC] [--host H] [--port P] [--no-reconnect] [--token - | --token-file PATH]"
         echo "  Default: use this machine's sshd on 22 if Remote Login is on, else run a no-sudo sshd"
         echo "  --user-sshd    always run our own sshd (127.0.0.1, pubkey-only: the host's ferry key, plus"
         echo "                 any key 'ferry tmux-key add' trusted here, e.g. a phone's)"
         echo "  --system-sshd  require the sshd on port 22 (needs Remote Login in System Settings)"
         echo "  --local PORT   publish the sshd already listening on PORT"
         echo "  --as PUBLIC    the port it is served from on the host [default: $TMUX_PORT]"
+        echo "  --no-reconnect exit when the tunnel drops; by default it dials the relay again with"
+        echo "                 backoff (2 s doubling to 60 s) after a network change, sleep or host restart"
         echo "  --token -      ask for the relay token with no echo (saved after the first good run;"
         echo "                 --token-file PATH reads it from a file; see 'ferry expose --help')"
         echo "  (--host/--port and the rest go to 'ferry expose'; tmux must be installed)"

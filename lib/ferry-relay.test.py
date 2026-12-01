@@ -1052,5 +1052,126 @@ class RelayMultiBindTest(RelayTest):
         self.assertEqual(results, {"a": b"a\n", "b": b"b\n", "c": b"c\n", "d": b"d\n"})
 
 
+class ExposeReconnectTest(RelayTest):
+    """`--reconnect` (the expose-tmux default): a dropped tunnel comes back by itself.
+
+    Before it, `ferry expose` exited at the first lost control connection and the
+    host's published port stayed closed until someone re-ran the command by hand
+    (a laptop that changed network, slept, or saw the host restart). Each test
+    breaks the tunnel a different real way and times the way back."""
+
+    def wait_until(self, cond, what, deadline=20.0):
+        end = time.time() + deadline
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.2)
+        self.fail(f"timed out waiting for {what}")
+
+    def start_expose_rc(self, *extra, token=None):
+        return self.ferry("expose", str(self.echo.port), "--as", str(self.public_port),
+                          "--host", "127.0.0.1", "--port", str(self.relay_port),
+                          "--token", token if token is not None else self.token(), *extra)
+
+    def test_a_relay_restart_is_followed_by_a_republish(self):
+        relay = self.start_relay()
+        expose = self.start_expose_rc("--reconnect")
+        self.wait_for_port(self.public_port, "the published port")
+        self.kill(relay)
+        self.wait_for_port(self.public_port, "the published port", want_open=False)
+        self.assertIsNone(expose.poll(), "expose --reconnect exited when the relay went away")
+        t0 = time.time()
+        self.start_relay()
+        self.wait_for_port(self.public_port, "the re-published port", deadline=30)
+        took = time.time() - t0
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+        self.assertLess(took, 30, f"re-publish took {took:.1f}s")
+
+    def test_without_reconnect_a_relay_restart_still_ends_expose(self):
+        relay = self.start_relay()
+        expose = self.start_expose_rc()
+        self.wait_for_port(self.public_port, "the published port")
+        self.kill(relay)
+        expose.wait(timeout=15)
+        self.assertEqual(expose.returncode, 1)
+        self.assertIn("relay closed the tunnel", expose.stdout.read())
+
+    def test_a_relay_that_is_not_up_yet_is_waited_for(self):
+        # A login agent can start before the host is reachable.
+        self.run_ferry("relay", "--token")  # creates the token without a listener
+        expose = self.start_expose_rc("--reconnect")
+        time.sleep(3)
+        self.assertIsNone(expose.poll(), "expose --reconnect gave up on a relay that was not up yet")
+        self.start_relay()
+        self.wait_for_port(self.public_port, "the published port", deadline=30)
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+
+    def test_a_held_public_port_is_retried_until_it_frees(self):
+        # After a network change the relay can still hold the old registration's
+        # listener until its keepalive notices; the new registration gets "cannot bind".
+        self.start_relay()
+        squat = socket.socket()
+        squat.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squat.bind(("127.0.0.1", self.public_port))
+        squat.listen(1)
+        expose = self.start_expose_rc("--reconnect")
+        time.sleep(4)
+        self.assertIsNone(expose.poll(), "expose --reconnect gave up on a busy public port")
+        self.assertNotIn(str(self.public_port), self.state())
+        squat.close()
+        self.wait_until(lambda: str(self.public_port) in self.state(),
+                        "the relay to publish once the port is free", deadline=40)
+        self.assertEqual(self.round_trip(), b"hello over the tunnel\n")
+
+    def test_a_bad_token_still_exits_with_reconnect_on(self):
+        self.start_relay()
+        expose = self.start_expose_rc("--reconnect", token="wrong")
+        expose.wait(timeout=15)
+        self.assertEqual(expose.returncode, 1)
+        self.assertIn("bad token", expose.stdout.read())
+
+    def test_killing_expose_still_closes_the_port_with_reconnect_on(self):
+        self.start_relay()
+        expose = self.start_expose_rc("--reconnect")
+        self.wait_for_port(self.public_port, "the published port")
+        self.kill(expose)
+        self.wait_for_port(self.public_port, "the published port", want_open=False)
+
+    def tmux_args(self, local, *extra):
+        return ("expose-tmux", "--local", str(local), "--as", str(self.public_port),
+                "--host", "127.0.0.1", "--port", str(self.relay_port), "--token", self.token(), *extra)
+
+    def test_expose_tmux_reconnects_by_default(self):
+        # The tunnel that matters: the host's `ferry tmux` way into a laptop.
+        if not shutil.which("tmux"):
+            self.skipTest("tmux is not installed here")
+        ssh = SshService()
+        ssh.start()
+        self.addCleanup(ssh.shutdown)
+        relay = self.start_relay()
+        p = self.ferry(*self.tmux_args(ssh.port))
+        self.wait_for_port(self.public_port, "the published ssh port")
+        self.kill(relay)
+        self.wait_for_port(self.public_port, "the published ssh port", want_open=False)
+        self.assertIsNone(p.poll(), "expose-tmux exited when the relay went away")
+        self.start_relay()
+        self.wait_for_port(self.public_port, "the re-published ssh port", deadline=30)
+        with socket.create_connection(("127.0.0.1", self.public_port), timeout=10) as s:
+            self.assertTrue(s.recv(8).startswith(b"SSH-"))
+
+    def test_expose_tmux_no_reconnect_exits_at_the_drop(self):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux is not installed here")
+        ssh = SshService()
+        ssh.start()
+        self.addCleanup(ssh.shutdown)
+        relay = self.start_relay()
+        p = self.ferry(*self.tmux_args(ssh.port, "--no-reconnect"))
+        self.wait_for_port(self.public_port, "the published ssh port")
+        self.kill(relay)
+        p.wait(timeout=15)
+        self.assertEqual(p.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

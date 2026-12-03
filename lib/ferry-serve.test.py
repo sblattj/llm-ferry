@@ -131,7 +131,10 @@ class TestShippedLaunchLines(unittest.TestCase):
 
     def test_the_mlx_launch_resets_and_appends(self):
         self.assertEqual(self.src.count('_ferry_reset_log "$log"'), 1)
-        self.assertEqual(self.src.count('nohup mlx_vlm.server "${mlargs[@]}" >> "$log"'), 1)
+        # On demand (#8): the server rides behind the supervisor's `--`, and the
+        # supervisor's own log is the one appended to.
+        self.assertEqual(self.src.count('-- mlx_vlm.server "${mlargs[@]}" >> "$log" 2>&1 & disown'), 1)
+        self.assertNotIn("nohup mlx_vlm.server", self.src)
 
     def test_reset_log_unlinks_rather_than_truncating(self):
         body = re.search(r"_ferry_reset_log\(\) \{(.*?)\n\}", self.src, re.S)
@@ -579,7 +582,7 @@ class TestLocalSchematronRetired(unittest.TestCase):
                 self.assertNotIn(name, self.code)
 
     def test_nothing_launches_a_local_schematron_server(self):
-        self.assertNotIn('_ferry_launch_mlx "local-schematron"', self.src)
+        self.assertNotIn('_ferry_launch_local_ondemand "local-schematron"', self.src)
         self.assertNotIn('"local-schematron" 900', self.src)
 
     def test_the_door_port_is_unchanged(self):
@@ -596,7 +599,7 @@ class TestLocalSchematronRetired(unittest.TestCase):
 
     def test_the_door_launches_no_backend(self):
         door = self._door()
-        self.assertNotIn("_ferry_launch_mlx", door)
+        self.assertNotIn("_ferry_launch_local_ondemand", door)
         self.assertNotIn("/v1/models\" \"local-schematron\"", door)
         self.assertIn("_ferry_launch_front", door)
         self.assertIn('"schematron" 120 readiness', door)
@@ -897,12 +900,15 @@ class TestMasterKeyProbes(unittest.TestCase):
             r' +"front" +120 readiness \|\| true')
 
     def test_mlx_lane_waits_keep_the_catalogue_probe(self):
-        # The MLX backends are loopback-only and never authenticated, and their
-        # /v1/models 200 IS the weights-resident signal (the port does not
-        # accept connections until the weights are resident). Switching them to
-        # a litellm-only route would report every cold load NOT READY forever.
-        self.assertIn('_ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/v1/models"',
+        # On demand since #8: `ferry up` waits for the local lane's SUPERVISOR,
+        # on its /ferry/local route, which never loads the model. A /v1/models
+        # probe there would answer from the supervisor too, but the status
+        # route is the honest "supervisor is up" signal. Still a strict
+        # content probe: loopback, never authenticated.
+        self.assertIn('_ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/ferry/local"',
                       self.src)
+        self.assertNotIn('_ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/v1/models"',
+                         self.src)
         for lane in ("$LOCAL_ORCH_PORT",):
             for m in re.finditer(r'_ferry_wait_http "http://127\.0\.0\.1:' +
                                  re.escape(lane) + r'[^"]*"', self.src):
@@ -1033,7 +1039,7 @@ class TestLocalLanesAreOptIn(unittest.TestCase):
         body = self._fn("cmd_up")
         m = re.search(r'elif \[\[ "\$LAUNCH_MODE" == "route" \]\]; then(.*?)\n  elif', body, re.S)
         route = m.group(1)
-        self.assertNotIn("_ferry_launch_mlx", route)
+        self.assertNotIn("_ferry_launch_local_ondemand", route)
         self.assertNotIn("_ferry_wait_http", route)
         # The mlx_vlm.server prerequisite guard is scoped to stack/local-*.
         self.assertRegex(body, r'if \[\[ "\$LAUNCH_MODE" == "stack" \|\| "\$LAUNCH_MODE" == local-\* \]\]; then')
@@ -1042,7 +1048,7 @@ class TestLocalLanesAreOptIn(unittest.TestCase):
         body = self._fn("cmd_up")
         stack = re.search(r'if \[\[ "\$LAUNCH_MODE" == "stack" \]\]; then(.*?)\n  elif \[\[ "\$LAUNCH_MODE" == "local-orch"',
                           body, re.S).group(1)
-        self.assertEqual(re.findall(r'_ferry_launch_mlx "([\w-]+)"', stack),
+        self.assertEqual(re.findall(r'_ferry_launch_local_ondemand "([\w-]+)"', stack),
                          ["local-orch"])
 
     # ---- the -i catalog ---------------------------------------------------

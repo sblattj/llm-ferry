@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""On-demand supervisor for ferry's local GPU lanes (issue #8).
+
+The local model (Inkling 2 Mini, ~16 GB of MLX weights) is not a service that
+should stay up: it should come up for a request, do the work, then go down.
+This process sits where the route config already points (127.0.0.1:8092, the
+backend of both `local-orch` and `local-sub`) and costs no GPU memory while
+idle:
+
+  * the first inference request starts `mlx_vlm.server` on an internal
+    loopback port, waits (bounded) until its /v1/models answers 200 (the
+    weights-resident signal), then proxies the request, streaming included;
+  * concurrent first requests share ONE start;
+  * a start that crashes or exceeds --start-timeout fails the request with a
+    clear 503 (local lanes have no cloud fallback, on purpose);
+  * when no request is in flight for --idle-secs, the server is stopped and
+    its memory freed; the next request starts it again;
+  * probes (GET /v1/models, /health*, /ferry/local) never start the model and
+    never reset the idle clock, so status checks and dashboards cannot keep
+    16 GB warm.
+
+No orphans. macOS has no parent-death signal, so the backend runs under a tiny
+guard (this same file, `--guard`) that holds the read end of a pipe from the
+supervisor. When the supervisor dies for ANY reason, SIGKILL included, the
+kernel closes the pipe, the guard reads EOF and kills the backend. On start
+the supervisor also reaps a stale `mlx_vlm.server` left on its backend port by
+an earlier run, and refuses (without killing) a foreign process holding it.
+
+Standard library only: `ferry up --local-orch` runs without litellm, and the
+tests run under plain python3.
+"""
+import argparse
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MARKER = "ferry-local-ondemand-marker"
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length", "host",
+}
+DEFAULT_IDLE_SECS = 300
+DEFAULT_START_TIMEOUT = 600
+
+
+def log(msg):
+    sys.stdout.write("%s [local-ondemand] %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+    sys.stdout.flush()
+
+
+# ── guard: the backend's parent, alive only while the supervisor is ─────────
+
+def run_guard(cmd):
+    """Run cmd as a child; kill it when stdin hits EOF (the supervisor died or
+    asked for a stop) or when we get SIGTERM/SIGINT. Exit with its status."""
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    stopping = threading.Event()
+
+    def stop_child(*_):
+        if stopping.is_set():
+            return
+        stopping.set()
+        if child.poll() is None:
+            try:
+                child.terminate()
+            except ProcessLookupError:
+                return
+            try:
+                child.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+
+    def watch_stdin():
+        # Raw fd reads, never sys.stdin: a daemon thread blocked inside a
+        # buffered reader when the interpreter finalizes makes CPython abort
+        # (Py_FatalError in _enter_buffered_busy), which macOS reports as a
+        # "Python quit unexpectedly" crash dialog.
+        try:
+            while os.read(0, 4096):
+                pass
+        except OSError:
+            pass
+        stop_child()
+
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=stop_child, daemon=True).start())
+    signal.signal(signal.SIGINT, lambda *_: threading.Thread(target=stop_child, daemon=True).start())
+    threading.Thread(target=watch_stdin, daemon=True).start()
+    rc = child.wait()
+    return rc if rc >= 0 else 128 - rc
+
+
+# ── port helpers ──────────────────────────────────────────────────────────────
+
+def port_holders(port):
+    """PIDs listening on 127.0.0.1/any :port (via lsof; empty if none)."""
+    try:
+        out = subprocess.run(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [int(p) for p in out.split() if p.strip().isdigit()]
+
+
+def proc_args(pid):
+    try:
+        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def port_open(port):
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+class StartError(Exception):
+    pass
+
+
+# ── the backend lifecycle ─────────────────────────────────────────────────────
+
+class Backend:
+    """One backend process, started on demand and stopped when idle.
+
+    States: stopped -> starting -> ready -> stopping -> stopped. All state
+    changes happen under self.cond; the slow parts (spawn + readiness wait,
+    terminate + wait) run outside it, flagged by the transient states so other
+    threads wait on the condition instead of racing.
+    """
+
+    def __init__(self, cmd, port, idle_secs, start_timeout, backend_log=None,
+                 stale_match=("mlx_vlm.server",)):
+        self.cmd = list(cmd)
+        self.port = port
+        self.idle_secs = idle_secs
+        self.start_timeout = start_timeout
+        self.backend_log = backend_log
+        self.stale_match = stale_match
+        self.cond = threading.Condition()
+        self.state = "stopped"
+        self.proc = None
+        self.guard_pipe = None
+        self.inflight = 0
+        self.last_activity = time.monotonic()
+        self.last_error = ""
+        self.started_at = None
+        self.starts = 0
+        self.stops = 0
+
+    # -- public API used by the proxy ------------------------------------------
+
+    def acquire(self):
+        """Block until the backend is ready, then count one in-flight request.
+        Raises StartError if the start fails or times out."""
+        deadline = time.monotonic() + self.start_timeout + 30
+        with self.cond:
+            while True:
+                if self.state == "ready":
+                    if self.proc is not None and self.proc.poll() is None:
+                        self.inflight += 1
+                        self.last_activity = time.monotonic()
+                        return
+                    self._mark_dead_locked("backend exited unexpectedly (rc=%s)" % (
+                        self.proc.returncode if self.proc else "?"))
+                if self.state == "stopped":
+                    self.state = "starting"
+                    break  # this thread does the start, outside the lock
+                # starting or stopping: wait for the other thread to finish
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StartError("timed out waiting for the local backend")
+                self.cond.wait(timeout=min(remaining, 1.0))
+                if self.state == "stopped" and self.last_error and self._failed_recently:
+                    raise StartError(self.last_error)
+        # We own the start.
+        try:
+            self._start()
+        except StartError as e:
+            with self.cond:
+                self.state = "stopped"
+                self.last_error = str(e)
+                self._failed_recently = True
+                self.cond.notify_all()
+            # Let waiters see the failure, then clear the flag so the NEXT
+            # request (not this burst) gets a fresh try.
+            threading.Timer(1.5, self._clear_failed).start()
+            raise
+        with self.cond:
+            self.state = "ready"
+            self.last_error = ""
+            self.inflight += 1
+            self.last_activity = time.monotonic()
+            self.cond.notify_all()
+
+    _failed_recently = False
+
+    def _clear_failed(self):
+        with self.cond:
+            self._failed_recently = False
+
+    def release(self):
+        with self.cond:
+            self.inflight = max(0, self.inflight - 1)
+            self.last_activity = time.monotonic()
+            self.cond.notify_all()
+
+    def status(self):
+        with self.cond:
+            idle_for = time.monotonic() - self.last_activity
+            return {
+                "state": self.state,
+                "backend_pid": self.backend_pid(),
+                "guard_pid": self.proc.pid if self.proc else None,
+                "backend_port": self.port,
+                "inflight": self.inflight,
+                "idle_secs": self.idle_secs,
+                "idle_for": round(idle_for, 1) if self.state == "ready" else None,
+                "starts": self.starts,
+                "stops": self.stops,
+                "last_error": self.last_error,
+            }
+
+    def backend_pid(self):
+        if not self.proc or self.proc.poll() is not None:
+            return None
+        try:
+            out = subprocess.run(["pgrep", "-P", str(self.proc.pid)],
+                                 capture_output=True, text=True, timeout=5).stdout.split()
+            return int(out[0]) if out else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+
+    def reap_idle(self):
+        """Called periodically: stop an idle backend, notice a dead one."""
+        with self.cond:
+            if self.state != "ready":
+                return
+            if self.proc is None or self.proc.poll() is not None:
+                self._mark_dead_locked("backend exited unexpectedly (rc=%s)" % (
+                    self.proc.returncode if self.proc else "?"))
+                return
+            if self.inflight > 0:
+                return
+            if time.monotonic() - self.last_activity < self.idle_secs:
+                return
+            self.state = "stopping"
+        log("idle %ss with nothing in flight: stopping the backend" % self.idle_secs)
+        self._stop_proc()
+        with self.cond:
+            self.state = "stopped"
+            self.stops += 1
+            self.cond.notify_all()
+
+    def shutdown(self):
+        with self.cond:
+            self.state = "stopping"
+        self._stop_proc()
+        with self.cond:
+            self.state = "stopped"
+            self.cond.notify_all()
+
+    # -- internals -------------------------------------------------------------
+
+    def _mark_dead_locked(self, why):
+        log(why)
+        self.last_error = why
+        self._close_pipe()
+        self.proc = None
+        self.state = "stopped"
+        self.cond.notify_all()
+
+    def _close_pipe(self):
+        if self.guard_pipe is not None:
+            try:
+                self.guard_pipe.close()
+            except OSError:
+                pass
+            self.guard_pipe = None
+
+    def _reap_stale(self):
+        holders = port_holders(self.port)
+        if not holders and not port_open(self.port):
+            return
+        if not holders:
+            raise StartError("backend port :%d is taken by a process lsof cannot see" % self.port)
+        for pid in holders:
+            args = proc_args(pid)
+            if any(m in args for m in self.stale_match) and ("--port %d" % self.port) in args:
+                log("reaping a stale backend on :%d (pid %d: %s)" % (self.port, pid, args[:160]))
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    continue
+            else:
+                raise StartError("backend port :%d is held by another program (pid %d: %s); "
+                                 "not killing it" % (self.port, pid, args[:160]))
+        for _ in range(100):
+            if not port_open(self.port):
+                return
+            time.sleep(0.1)
+        for pid in port_holders(self.port):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.5)
+        if port_open(self.port):
+            raise StartError("could not free backend port :%d" % self.port)
+
+    def _start(self):
+        self._reap_stale()
+        out = subprocess.DEVNULL
+        if self.backend_log:
+            out = open(self.backend_log, "ab")
+        r, w = os.pipe()
+        log("starting the backend: %s" % " ".join(self.cmd))
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--guard", MARKER, "--"] + self.cmd,
+                stdin=r, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                close_fds=True)
+        except OSError as e:
+            os.close(r)
+            os.close(w)
+            raise StartError("could not launch the backend: %s" % e)
+        finally:
+            if out is not subprocess.DEVNULL:
+                out.close()
+        os.close(r)
+        self.proc = proc
+        self.guard_pipe = os.fdopen(w, "wb", buffering=0)
+        self.starts += 1
+        url = "/v1/models"
+        while True:
+            if proc.poll() is not None:
+                self._close_pipe()
+                self.proc = None
+                raise StartError("the local backend exited during start (rc=%s)%s" % (
+                    proc.returncode, "; see %s" % self.backend_log if self.backend_log else ""))
+            if time.monotonic() - t0 > self.start_timeout:
+                self._stop_proc()
+                raise StartError("the local backend was not ready after %ss; stopped it" % self.start_timeout)
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                c.request("GET", url)
+                code = c.getresponse().status
+                c.close()
+                if 200 <= code < 300:
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.25)
+        self.started_at = time.monotonic()
+        log("backend ready in %.1fs (guard pid %d)" % (time.monotonic() - t0, proc.pid))
+
+    def _stop_proc(self):
+        proc = self.proc
+        if proc is None:
+            return
+        # Closing the pipe is the guard's stop signal; SIGTERM to the group is
+        # the belt-and-braces path, SIGKILL the last resort.
+        self._close_pipe()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=10)
+        self.proc = None
+        log("backend stopped")
+
+
+# ── the proxy ─────────────────────────────────────────────────────────────────
+
+def is_probe(method, path):
+    p = path.split("?", 1)[0].rstrip("/")
+    if method not in ("GET", "HEAD"):
+        return False
+    return p in ("", "/v1/models", "/models", "/ferry/local") or p.startswith("/health")
+
+
+def make_handler(backend, model_id):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "ferry-local-ondemand"
+
+        def log_message(self, fmt, *args):  # quiet: one line per request below
+            pass
+
+        def _json(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _read_body(self):
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                chunks = []
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n else b""
+
+        def _probe(self):
+            p = self.path.split("?", 1)[0].rstrip("/")
+            if p == "/ferry/local":
+                return self._json(200, backend.status())
+            if p in ("/v1/models", "/models"):
+                return self._json(200, {"object": "list", "data": [
+                    {"id": model_id, "object": "model", "created": 0, "owned_by": "ferry-local"}]})
+            return self._json(200, {"status": "ok", "backend": backend.status()["state"]})
+
+        def _handle(self):
+            if is_probe(self.command, self.path):
+                return self._probe()
+            body = self._read_body()
+            try:
+                backend.acquire()
+            except StartError as e:
+                log("%s %s -> 503: %s" % (self.command, self.path, e))
+                return self._json(503, {"error": {
+                    "message": "local lane unavailable: %s" % e,
+                    "type": "local_backend_unavailable", "code": 503}})
+            try:
+                self._proxy(body)
+            finally:
+                backend.release()
+
+        def _proxy(self, body):
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
+            headers["Content-Length"] = str(len(body))
+            conn = http.client.HTTPConnection("127.0.0.1", backend.port, timeout=1800)
+            try:
+                try:
+                    conn.request(self.command, self.path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                except (OSError, http.client.HTTPException) as e:
+                    return self._json(502, {"error": {
+                        "message": "local backend error: %s" % e,
+                        "type": "local_backend_error", "code": 502}})
+                length = resp.getheader("Content-Length")
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP_BY_HOP:
+                        self.send_header(k, v)
+                chunked = length is None
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", length)
+                self.end_headers()
+                try:
+                    while True:
+                        data = resp.read1(65536)
+                        if not data:
+                            break
+                        if chunked:
+                            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                        else:
+                            self.wfile.write(data)
+                        self.wfile.flush()
+                    if chunked:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    log("client dropped %s %s mid-response" % (self.command, self.path))
+            finally:
+                conn.close()
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = _handle
+
+    return Handler
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--guard"]:
+        rest = argv[1:]
+        if rest[:1] == [MARKER]:
+            rest = rest[1:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        rc = run_guard(rest)
+        # os._exit, not a normal return: the stdin watcher may still be
+        # blocked in read(), and interpreter teardown under a live daemon
+        # thread is what aborts. Nothing is left to flush in the guard.
+        os._exit(rc)
+
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--port", type=int, required=True, help="where clients reach the lane")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--backend-port", type=int, required=True)
+    ap.add_argument("--idle-secs", type=float,
+                    default=float(os.environ.get("FERRY_LOCAL_IDLE_SECS", DEFAULT_IDLE_SECS)))
+    ap.add_argument("--start-timeout", type=float,
+                    default=float(os.environ.get("FERRY_LOCAL_START_TIMEOUT", DEFAULT_START_TIMEOUT)))
+    ap.add_argument("--backend-log", default=None)
+    ap.add_argument("--model-id", default="local")
+    ap.add_argument("--marker", default=MARKER, help="argv sentinel for ferry down")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER, help="-- backend command line")
+    a = ap.parse_args(argv)
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        ap.error("missing the backend command after --")
+
+    backend = Backend(cmd, a.backend_port, a.idle_secs, a.start_timeout, a.backend_log)
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
+    # socketserver's default listen backlog is 5: a burst of concurrent agent
+    # requests (the front runs several workers) would get connection resets.
+    ThreadingHTTPServer.request_queue_size = 256
+    try:
+        server = ThreadingHTTPServer((a.host, a.port), make_handler(backend, a.model_id))
+    except OSError as e:
+        log("cannot listen on %s:%d: %s" % (a.host, a.port, e))
+        return 1
+
+    def on_signal(signum, _frame):
+        log("signal %d: stopping the backend and exiting" % signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    def reaper():
+        while True:
+            time.sleep(min(1.0, max(0.1, a.idle_secs / 4)))
+            try:
+                backend.reap_idle()
+            except Exception as e:  # never let the reaper die silently
+                log("reaper error: %r" % e)
+
+    threading.Thread(target=reaper, daemon=True).start()
+    log("listening on %s:%d; backend :%d starts on demand, stops after %ss idle (start timeout %ss)"
+        % (a.host, a.port, a.backend_port, a.idle_secs, a.start_timeout))
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        backend.shutdown()
+        server.server_close()
+        log("exited")
+    # Handler and reaper daemon threads may still be writing to stdout; skip
+    # interpreter teardown (see watch_stdin) after an explicit flush.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

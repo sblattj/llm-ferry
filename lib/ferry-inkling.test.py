@@ -77,12 +77,12 @@ class TestBuiltFerry(unittest.TestCase):
         cls.src = read("ferry")
 
     def test_launch_passes_the_draft_block_only_with_a_draft(self):
-        body = fn(self.src, "_ferry_launch_mlx")
+        body = fn(self.src, "_ferry_launch_local_ondemand")
         self.assertIn('[[ -n "$draft" && -n "$draft_block" ]] && '
                       'mlargs+=(--draft-block-size "$draft_block")', body)
 
     def test_launch_still_binds_loopback_only(self):
-        body = fn(self.src, "_ferry_launch_mlx")
+        body = fn(self.src, "_ferry_launch_local_ondemand")
         code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
         self.assertIn("--host 127.0.0.1", code)
         self.assertNotIn("0.0.0.0", code)
@@ -90,14 +90,14 @@ class TestBuiltFerry(unittest.TestCase):
     def test_every_local_orch_launch_passes_the_block(self):
         # A call may wrap with backslash continuations; take it whole.
         calls = [re.sub(r"\\\n\s*", " ", m) for m in
-                 re.findall(r'_ferry_launch_mlx "local-orch" ((?:[^\n]*\\\n)*[^\n]*)', self.src)]
+                 re.findall(r'_ferry_launch_local_ondemand "local-orch" ((?:[^\n]*\\\n)*[^\n]*)', self.src)]
         self.assertTrue(calls)
         for c in calls:
             self.assertIn('"$LOCAL_DRAFT_ORCH"', c)
             self.assertTrue(c.rstrip().endswith('"$LOCAL_DRAFT_BLOCK_ORCH"'), c)
 
     def test_no_separate_local_sub_server(self):
-        self.assertNotIn('_ferry_launch_mlx "local-sub"', self.src)
+        self.assertNotIn('_ferry_launch_local_ondemand "local-sub"', self.src)
         self.assertNotIn("$LOCAL_SUB_PORT", self.src)
 
     def test_nemotron_patch_is_gone(self):

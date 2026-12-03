@@ -186,8 +186,9 @@ Encrypted transfer over an UNTRUSTED channel (no LAN required):
 
 Options for 'up':
   (no flags)         The CLOUD lanes only (:$PORT). The two local GPU lanes below
-                       (local-orch, local-sub: one ~16 GB Inkling server) are
-                       OFF unless you opt in: --with-local / -a / --all / --stack, or
+                       (local-orch, local-sub: one ~16 GB Inkling server, loaded on
+                       the first request and unloaded after FERRY_LOCAL_IDLE_SECS,
+                       default 300, idle) are OFF unless you opt in: --with-local / -a / --all / --stack, or
                        FERRY_LOCAL=1 (shell or ~/.config/ferry/secrets.env), which
                        makes a no-flag 'ferry up' the full stack. THE FULL STACK is
                        all eight lanes on one endpoint (:$PORT):

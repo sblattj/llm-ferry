@@ -232,9 +232,16 @@ SHARE_PORT="${FERRY_SHARE_PORT:-8095}"
 HF_PORT="8096"
 PROXY_PORT="8097"
 RELAY_PORT="${FERRY_RELAY_PORT:-8098}"         # reverse-expose control port — clients dial IN to publish OUT
-LOCAL_ORCH_PORT="8092"    # MLX backend for BOTH `local-orch` and `local-sub` (one Inkling server)
-# 8093 was the separate `local-sub` backend until v1.55.0; both lane names now
-# front the one server on $LOCAL_ORCH_PORT, so nothing listens there any more.
+LOCAL_ORCH_PORT="8092"    # BOTH `local-orch` and `local-sub` (one Inkling server, on demand)
+# On demand since v1.56.0 (#8): $LOCAL_ORCH_PORT is held by a small supervisor
+# (front/ferry_local_ondemand.py) that costs no GPU memory while idle. The first
+# inference request starts mlx_vlm.server on the INTERNAL $LOCAL_ORCH_BACKEND_PORT,
+# and $LOCAL_IDLE_SECS with nothing in flight stops it again. 8093 was the
+# separate `local-sub` backend until v1.55.0; it is reused here because it is
+# already reserved (relay) and freed (`ferry down`). Loopback only.
+LOCAL_ORCH_BACKEND_PORT="8093"
+LOCAL_IDLE_SECS="${FERRY_LOCAL_IDLE_SECS:-300}"        # stop the model after 5 min idle
+LOCAL_START_TIMEOUT="${FERRY_LOCAL_START_TIMEOUT:-600}" # a cold load is tens of seconds
 # Dedicated door for the schematron extraction lane (`ferry up --schematron`):
 # a scraper workload targets :8094 while the stack keeps :8090, so neither
 # door's restarts can disturb the other. 8094 is the one gap left in the
@@ -401,6 +408,8 @@ LOCAL_LOG="$LOG_DIR/local-gpu-$PORT.log"
 CLOUD_LOG="$LOG_DIR/cloud-proxy-$PORT.log"
 # Stack mode gives the MLX server its own log, apart from the front door's.
 LOCAL_ORCH_LOG="$LOG_DIR/local-orch-$LOCAL_ORCH_PORT.log"
+# The on-demand supervisor's own log (starts, idle stops, refusals).
+LOCAL_ONDEMAND_LOG="$LOG_DIR/local-ondemand-$LOCAL_ORCH_PORT.log"
 SHARE_LOG="$LOG_DIR/share-$SHARE_PORT.log"
 
 # Client telemetry (`ferry msg` / `ferry log` -> the share server's /hq) lands here.

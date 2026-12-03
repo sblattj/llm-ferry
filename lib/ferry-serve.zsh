@@ -345,26 +345,38 @@ _ferry_stop_litellm() {
   sleep 1
 }
 
-# _ferry_launch_mlx <label> <model> <draft|""> <port> <log> <kv_bits> <max_kv> <max_seqs> <apc_blocks> [draft_block]
-# Launch ONE mlx_vlm.server lane in the background under the KV/memory governor.
-# Every governor flag is conditional, so passing "" for one drops it from the
-# launch line rather than sending an empty value.
-_ferry_launch_mlx() {
-  local label="$1" model="$2" draft="$3" port="$4" log="$5"
-  local kv_bits="$6" max_kv="$7" max_seqs="$8" apc_blocks="$9" draft_block="${10:-}"
+# _ferry_launch_local_ondemand <label> <port> <backend_port> <log> <backend_log>
+#                              <model> <draft|""> <kv_bits> <max_kv> <max_seqs> <apc_blocks> [draft_block]
+# Put the local lane on <port> ON DEMAND (#8). What starts now is a small
+# stdlib supervisor (front/ferry_local_ondemand.py) that holds no model: the
+# first inference request makes it start mlx_vlm.server on the INTERNAL
+# <backend_port>, wait (bounded, $LOCAL_START_TIMEOUT) for the weights, and
+# proxy; $LOCAL_IDLE_SECS with nothing in flight stops the server and frees its
+# ~16 GB. Probes (/v1/models, /health) never load the model. The server runs
+# under a guard tied to the supervisor by a pipe, so it cannot outlive it, even
+# on SIGKILL. Every governor flag is conditional, so passing "" for one drops
+# it from the server's command line rather than sending an empty value.
+_ferry_launch_local_ondemand() {
+  local label="$1" port="$2" backend_port="$3" log="$4" backend_log="$5"
+  local model="$6" draft="$7" kv_bits="$8" max_kv="$9" max_seqs="${10}" apc_blocks="${11}" draft_block="${12:-}"
+  local py
+  py="$(command -v python3 2>/dev/null)" || py=""
+  if [[ -z "$py" ]]; then
+    echo "Error: python3 is missing; the local lane's on-demand supervisor needs it."
+    return 1
+  fi
 
-  # APC is env-driven, not a flag. Exporting immediately before each nohup means
-  # each lane inherits ITS OWN pool size (the child snapshots the env at fork).
+  # APC is env-driven, not a flag. The supervisor, its guard and the server all
+  # inherit this env, so the pool size reaches the server whenever it starts.
   export APC_ENABLED=1
   [[ -n "$apc_blocks" ]] && export APC_NUM_BLOCKS="$apc_blocks"
 
-  # Internal backends behind the litellm front door: the front door reaches
-  # them on loopback (api_base: http://127.0.0.1:...), so loopback bind is all
-  # they need. Binding 0.0.0.0 exposed unauthenticated inference to the LAN.
+  # Internal backend behind the supervisor: loopback bind is all it needs.
+  # Binding 0.0.0.0 exposed unauthenticated inference to the LAN.
   local mlargs=(
     --model "$model"
     --host 127.0.0.1
-    --port "$port"
+    --port "$backend_port"
   )
   [[ -n "$draft" ]]    && mlargs+=(--draft-model "$draft")
   # The drafter's own config carries a block size, but the measured best for
@@ -374,12 +386,24 @@ _ferry_launch_mlx() {
   [[ -n "$max_kv" ]]   && mlargs+=(--max-kv-size "$max_kv")
   [[ -n "$max_seqs" ]] && mlargs+=(--max-num-seqs "$max_seqs")
 
-  echo ">>> [$label] $model"
-  echo "        port   :$port   draft=${draft:-none}${draft:+ block=${draft_block:-model default}}"
-  echo "        KV gov kv-bits=${kv_bits:-off} max-kv=${max_kv:-off} seqs=${max_seqs:-off} apc-blocks=${apc_blocks:-off}"
-  echo "        log    $log"
+  echo ">>> [$label] $model  (on demand)"
+  echo "        port   :$port -> mlx_vlm.server on 127.0.0.1:$backend_port when a request arrives"
+  echo "        idle   stops after ${LOCAL_IDLE_SECS}s with nothing in flight (FERRY_LOCAL_IDLE_SECS)"
+  echo "        start  bounded at ${LOCAL_START_TIMEOUT}s (FERRY_LOCAL_START_TIMEOUT)"
+  echo "        draft=${draft:-none}${draft:+ block=${draft_block:-model default}}  KV gov kv-bits=${kv_bits:-off} max-kv=${max_kv:-off} seqs=${max_seqs:-off} apc-blocks=${apc_blocks:-off}"
+  echo "        log    $log (supervisor), $backend_log (server)"
+  _ferry_free_port "$backend_port"
   _ferry_reset_log "$log"
-  nohup mlx_vlm.server "${mlargs[@]}" >> "$log" 2>&1 & disown
+  _ferry_reset_log "$backend_log"
+  nohup "$py" "$APP_DIR/front/ferry_local_ondemand.py" \
+    --port "$port" \
+    --backend-port "$backend_port" \
+    --idle-secs "$LOCAL_IDLE_SECS" \
+    --start-timeout "$LOCAL_START_TIMEOUT" \
+    --model-id "$model" \
+    --backend-log "$backend_log" \
+    --marker ferry-local-ondemand-marker \
+    -- mlx_vlm.server "${mlargs[@]}" >> "$log" 2>&1 & disown
 }
 
 # _ferry_wait_http <url> <label> [timeout-seconds] [mode]
@@ -715,22 +739,24 @@ cmd_up() {
     echo "   super-flash  cloud   Gemini Flash Latest (OpenRouter), Gemini-only; no model fallback"
     echo "   schematron   cloud   OpenRouter schematron-v2-turbo (HTML→JSON); no fallback"
     echo "   schematron-cloud  cloud  same model, kept name; never a fallback"
-    echo "   local-orch   GPU     $LOCAL_MODEL_ORCH (+ DSpark draft)"
+    echo "   local-orch   GPU     $LOCAL_MODEL_ORCH (+ DSpark draft), loaded on demand"
     echo "   local-sub    GPU     same server as local-orch"
     echo "================================================================="
 
     _ferry_free_port "$LOCAL_ORCH_PORT"
 
-    # The one MLX server starts first: its load is dominated by streaming ~16GB
-    # out of the HF cache, and the front door below comes up while it loads.
-    _ferry_launch_mlx "local-orch" "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
-      "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_LOG" \
+    # The local lane is ON DEMAND (#8): only its supervisor starts here, no
+    # weights. The first local-orch/local-sub request loads the model (tens of
+    # seconds cold), and it unloads after $LOCAL_IDLE_SECS idle.
+    _ferry_launch_local_ondemand "local-orch" "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_BACKEND_PORT" \
+      "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
+      "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
       "$LOCAL_DRAFT_BLOCK_ORCH"
 
-    # litellm does NOT probe its backends at boot, so the front door can come up
-    # in parallel with the GPU lanes. A call that arrives before a lane is warm
-    # fails on THAT lane only — the cloud lanes are servable immediately.
+    # litellm does NOT probe its backends at boot, so the front door comes up
+    # right away. A local-orch/local-sub call while the model is unloaded waits
+    # for the supervisor to load it (bounded); the cloud lanes never wait.
     echo ">>> [front] litellm --config $FERRY_ROUTE_CONFIG"
     echo "        port   :$target_port"
     echo "        workers:$FERRY_FRONT_WORKERS"
@@ -747,14 +773,14 @@ cmd_up() {
         --host 0.0.0.0 >> "$cloud_log" 2>&1 & disown
     fi
 
-    echo ">>> Waiting for lanes (MLX loads ~16GB of weights; that is the slow part)..."
+    echo ">>> Waiting for the front door and the local lane's supervisor..."
     # Front door: pure readiness, so probe the public liveliness route (it stays
     # public under master_key) and let readiness mode accept a 401 as "up" for
-    # any litellm that gates it anyway. The MLX lanes keep their /v1/models
-    # probes: no litellm in front, no auth ever, and the 200 is the
-    # weights-resident signal the liveliness route cannot give.
+    # any litellm that gates it anyway. The local lane is probed on its
+    # supervisor's /ferry/local status route, which answers without loading
+    # the model (the model loads on the first request, not here).
     _ferry_wait_http "http://127.0.0.1:$target_port/health/liveliness" "front"      120 readiness || true
-    _ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/v1/models"   "local-orch" 900 || true
+    _ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/ferry/local" "local-orch (on demand)" 30 || true
 
     echo "================================================================="
     echo ">>> Stack up. Lanes served on http://$MDNS_NAME:$target_port/v1 :"
@@ -776,11 +802,13 @@ cmd_up() {
     # local-sub is the same model since v1.55.0, so --local-sub lands here too.
     echo ">>> Launching the local lane alone (no route proxy)."
     echo "    (subagent fan-out: raise LOCAL_ORCH_MAX_SEQS to admit more concurrent agents)"
-    _ferry_launch_mlx "local-orch" "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
-      "$target_port" "$LOCAL_LOG" \
+    # On demand (#8), like the stack: the model loads on the first request.
+    _ferry_launch_local_ondemand "local-orch" "$target_port" "$LOCAL_ORCH_BACKEND_PORT" \
+      "$LOCAL_LOG" "$LOG_DIR/local-orch-$LOCAL_ORCH_BACKEND_PORT.log" \
+      "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
       "$LOCAL_DRAFT_BLOCK_ORCH"
-    _ferry_wait_http "http://127.0.0.1:$target_port/v1/models" "local-orch" 900 || true
+    _ferry_wait_http "http://127.0.0.1:$target_port/ferry/local" "local-orch (on demand)" 30 || true
 
   elif [[ "$LAUNCH_MODE" == "cloud" ]]; then
     # Start cloud API proxy
@@ -1028,8 +1056,11 @@ cmd_down() {
 
   echo ">>> Stopping all LLM-Ferry servers, cloud proxies, and share servers..."
 
-  # Terminate local model servers. One pkill covers every stack MLX server (the
-  # same binary on different ports) as well as any single-lane server.
+  # Terminate the local lane's on-demand supervisor FIRST (#8): on SIGTERM it
+  # stops its model server itself, and with it gone nothing restarts one.
+  pkill -f "ferry-local-ondemand-marker" || true
+  # Then any model server: one pkill covers a server the supervisor was still
+  # stopping, a pre-v1.56.0 eager server, and a host-serve.sh server.
   pkill -f mlx_vlm.server || true
 
   # Belt-and-braces: free the stack's internal lane ports even if something OTHER
@@ -1078,11 +1109,11 @@ cmd_down() {
   echo ">>> Success: All servers stopped."
 }
 
-# cmd_reload — restart ONLY the litellm front door, leaving the GPU lanes
-# (mlx_vlm.server on :$LOCAL_ORCH_PORT) warm. Route-config edits
-# (a new fallback hop, a retuned chain, a new key) only need the proxy to re-read
-# ~/.config/ferry/litellm.yaml; a full `ferry down && ferry up` would also reload
-# ~16GB of MLX weights for no reason. This is the fast path for config changes.
+# cmd_reload — restart ONLY the litellm front door, leaving the local lane's
+# on-demand supervisor on :$LOCAL_ORCH_PORT (and a model it has loaded) as is.
+# Route-config edits (a new fallback hop, a retuned chain, a new key) only need
+# the proxy to re-read ~/.config/ferry/litellm.yaml; a full `ferry down && ferry
+# up` would also drop a loaded model. This is the fast path for config changes.
 cmd_reload() {
   if (( CLIENT_MODE )); then
     echo "Error: Command 'ferry reload' is only available on the LLM-Ferry Host Mac."
@@ -1239,10 +1270,31 @@ cmd_status() {
         fi
       fi
 
+      # On demand since v1.56.0 (#8): the port holder is the supervisor, and the
+      # model server (if loaded) is its backend. /ferry/local says which, and
+      # never loads the model. A pre-v1.56.0 eager server has no such route and
+      # falls through to the argv read below.
+      local _od="" _od_pid=""
+      if [[ "$p" == "$LOCAL_ORCH_PORT" ]]; then
+        _od=$(curl -fsS -m 3 "http://127.0.0.1:$p/ferry/local" 2>/dev/null \
+          | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"], d.get("backend_pid") or "", d.get("idle_secs"), d.get("inflight"))' 2>/dev/null) || _od=""
+        if [[ -n "$_od" ]]; then
+          local -a _odf=(${=_od})
+          if [[ "${_odf[1]}" == "ready" && -n "${_odf[2]}" && "${_odf[2]}" == <-> ]]; then
+            _od_pid="${_odf[2]}"
+            echo "    On demand: model ${C_GREEN}LOADED${C_RESET} (server PID $_od_pid, ${_odf[4]} in flight; unloads after ${_odf[3]}s idle)"
+          else
+            echo "    On demand: model ${C_YELLOW}not loaded${C_RESET} (${_odf[1]}; the next local-orch/local-sub request loads it)"
+          fi
+        fi
+      fi
+
       # phys_footprint is the number that matters for an MLX lane — RSS is blind
       # to wired GPU memory, so `ps` cheerfully under-reports a 50GB model server.
-      if [[ "$p" == "$LOCAL_ORCH_PORT" ]] && command -v footprint >/dev/null 2>&1; then
-        local fp=$(footprint "$pid" 2>/dev/null | grep -iE "phys_footprint" | head -1 | tr -s ' ')
+      local _fp_pid="$pid"
+      [[ -n "$_od" ]] && _fp_pid="$_od_pid"
+      if [[ "$p" == "$LOCAL_ORCH_PORT" && -n "$_fp_pid" ]] && command -v footprint >/dev/null 2>&1; then
+        local fp=$(footprint "$_fp_pid" 2>/dev/null | grep -iE "phys_footprint" | head -1 | tr -s ' ')
         [[ -n "$fp" ]] && echo "    Memory: $fp"
       fi
 
@@ -1250,7 +1302,8 @@ cmd_status() {
         # An MLX lane's /v1/models lists the whole HuggingFace CACHE, not what is
         # loaded — printing it would advertise eight models this lane cannot serve
         # without a reload. The launch line is the truth, so read --model from argv.
-        local loaded=$(ps -p "$pid" -o args= 2>/dev/null | sed -E 's/.*--model[= ]+([^ ]+).*/\1/')
+        local loaded=""
+        [[ -z "$_od" || -n "$_od_pid" ]] && loaded=$(ps -p "${_od_pid:-$pid}" -o args= 2>/dev/null | sed -E 's/.*--model[= ]+([^ ]+).*/\1/')
         [[ -n "$loaded" ]] && echo "    Model loaded: ${C_GREEN}$loaded${C_RESET}"
         echo "    (internal backend — address this lane as a lane name on :$PORT, not here)"
       elif [[ "$p" != "$SHARE_PORT" ]]; then

@@ -212,7 +212,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## The stack — eight lanes on one endpoint
 
-`ferry up -c/-m` serves **one** model. Plain **`ferry up`** serves the **cloud lanes** of the stack. **`ferry up --with-local`** (or `FERRY_LOCAL=1` in the shell or `~/.config/ferry/secrets.env`, which makes a plain `ferry up` do the same) serves the full **stack**: eight named **lanes** on a single OpenAI-compatible endpoint, driven by a [LiteLLM config](https://docs.litellm.ai/docs/proxy/configs) plus one local MLX server. **The two local GPU lanes (one ~16 GB model) never start or download unless you opt in.**
+`ferry up -c/-m` serves **one** model. Plain **`ferry up`** serves the **cloud lanes** of the stack. **`ferry up --with-local`** (or `FERRY_LOCAL=1` in the shell or `~/.config/ferry/secrets.env`, which makes a plain `ferry up` do the same) serves the full **stack**: eight named **lanes** on a single OpenAI-compatible endpoint, driven by a [LiteLLM config](https://docs.litellm.ai/docs/proxy/configs) plus one local MLX server. **The two local GPU lanes (one ~16 GB model) never start or download unless you opt in**, and once opted in the model loads only when a request needs it and unloads when idle (see [On demand](#on-demand-local-lanes)).
 
 | Lane | Where it runs | What it is |
 |---|---|---|
@@ -276,10 +276,21 @@ Fleet internals — sticky-selection vs `FERRY_FLEET` visibility, the strict hos
 
 The local GPU lanes are **opt-in**. Both lanes run under `mlx-vlm` (one server) and start together with `ferry up --with-local` (or a plain `ferry up` when `FERRY_LOCAL=1`); each can also be served alone on `:8090` with `ferry up --local-orch` / `--local-sub`. Fetch the weights with `ferry install --with-local`. `./host-reset.sh --full` relaunches them only if you opted in or they were already running.
 
-- **`local-orch` and `local-sub`: Inkling-2-Mini, MLX 4-bit** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, ~16 GB). One `mlx_vlm.server` on internal `127.0.0.1:8092` serves both lane names, so the driver and the fan-out workers share one resident copy of the weights. It runs with a **DSpark speculative drafter** (`~/.local/share/llm-ferry/drafters/Inkling-2-Mini-DSpark`, ~0.6 GB, built by `ferry install --with-local` from the MTP head of `thinkingmachines/Inkling-2-Mini` via `mlx_vlm.split_mtp`) passed with `--draft-block-size 5`: about 56 tok/s decode through `mlx_vlm.server`, peak memory about 22 GB. KV quantization is off by default on this lane, because draft verification crashes on a quantized KV cache. mlx-vlm is pinned to 0.8.1. Port 8093 is retired.
+### On-demand local lanes
+
+The local model is not a service that stays up: it comes up for a request, does the work, then goes down. `ferry up --with-local` starts a small supervisor on `127.0.0.1:8092` (the address the route config points both lane names at), not the model. It holds no GPU memory while idle.
+
+- The first `local-orch` or `local-sub` request starts `mlx_vlm.server` on the internal `127.0.0.1:8093`, waits for the weights to load (tens of seconds cold, bounded by `FERRY_LOCAL_START_TIMEOUT`, default 600 s), then serves it, streaming included. Requests that arrive during the load share the same start.
+- With nothing in flight for `FERRY_LOCAL_IDLE_SECS` (default 300 s) the supervisor stops the server and its ~18 GB footprint is freed. A request still streaming keeps it up.
+- A start that crashes or times out fails the request with a 503 that says so. Local lanes still have no cloud fallback.
+- `GET /v1/models`, `/health` and `ferry status` never load the model. `ferry status` shows whether it is loaded; `curl -s http://127.0.0.1:8092/ferry/local` gives the supervisor's state as JSON.
+- No orphans: the server runs under a guard tied to the supervisor by a pipe, so it dies with the supervisor even on `kill -9`, and the supervisor reaps a stale server left on `:8093` by an earlier run. `ferry down` stops both.
+- Set either variable in the shell or `~/.config/ferry/secrets.env` before `ferry up`. `ferry up --local-orch` (the lane alone on `:8090`) is on demand the same way.
+
+- **`local-orch` and `local-sub`: Inkling-2-Mini, MLX 4-bit** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, ~16 GB). One `mlx_vlm.server` on internal `127.0.0.1:8092` serves both lane names, so the driver and the fan-out workers share one resident copy of the weights. It runs with a **DSpark speculative drafter** (`~/.local/share/llm-ferry/drafters/Inkling-2-Mini-DSpark`, ~0.6 GB, built by `ferry install --with-local` from the MTP head of `thinkingmachines/Inkling-2-Mini` via `mlx_vlm.split_mtp`) passed with `--draft-block-size 5`: about 56 tok/s decode through `mlx_vlm.server`, peak memory about 22 GB. KV quantization is off by default on this lane, because draft verification crashes on a quantized KV cache. mlx-vlm is pinned to 0.8.1. Since v1.56.0 the server is loaded on demand (below); port 8093 is its internal port.
 - **Retired in v1.55.0:** the Qwen3.8-27B nvfp4 (`local-orch`), Nemotron 3 Nano (`local-sub`, :8093) and Schematron-8B (`schematron`, :8100) local lanes. `./host-reset.sh` rewrites a route config that still points at them, with a backup, and `ferry down` still frees the retired ports.
 
-These are **defaults**: swap the model for an MLX-compatible one your Mac's unified memory can hold via `LOCAL_MODEL_ORCH` / `LOCAL_MODEL_SUB` in `lib/ferry-core.zsh` (then `./build.zsh`). The Inkling server keeps ~16 GB of weights resident before any KV cache; the governor below keeps that safe, with per-lane overrides (`LOCAL_SUB_MAX_KV`, …) to shrink one lane without touching the others.
+These are **defaults**: swap the model for an MLX-compatible one your Mac's unified memory can hold via `LOCAL_MODEL_ORCH` / `LOCAL_MODEL_SUB` in `lib/ferry-core.zsh` (then `./build.zsh`). While loaded, the Inkling server keeps ~16 GB of weights resident before any KV cache; the governor below keeps that safe, with per-lane overrides (`LOCAL_SUB_MAX_KV`, …) to shrink one lane without touching the others.
 
 ## Dashboards & observability
 

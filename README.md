@@ -201,6 +201,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.56.1: the local lane's idle and start bounds work from secrets.env](docs/releases/v1.56.1.md)**: `FERRY_LOCAL_IDLE_SECS` and `FERRY_LOCAL_START_TIMEOUT` set in `~/.config/ferry/secrets.env` now take effect; v1.56.0 read them only from the shell.
 - **[v1.56.0: the local model loads on demand and unloads when idle](docs/releases/v1.56.0.md)**: `ferry up` starts a small supervisor on `:8092` instead of the ~18 GB Inkling server; the first `local-orch` or `local-sub` request loads it, it stops after `FERRY_LOCAL_IDLE_SECS` (300 s) idle, concurrent first requests share one start, and a failed start is a clear 503 with no cloud fallback.
 - **[v1.55.0: Inkling 2 Mini is the only local model](docs/releases/v1.55.0.md)**: `local-orch` and `local-sub` share one Inkling 2 Mini server with a DSpark drafter (about 56 tok/s, ~16 GB of weights); the Qwen, Nemotron and local Schematron lanes are retired and `schematron` runs off-box. `host-reset.sh` migrates your route config.
 - **[v1.54.0: expose-tmux reconnects after a dropped tunnel](docs/releases/v1.54.0.md)**: after a Wi-Fi change, sleep or relay restart the tunnel comes back by itself (backoff 2 s doubling to 60 s); `--no-reconnect` keeps the old behavior.

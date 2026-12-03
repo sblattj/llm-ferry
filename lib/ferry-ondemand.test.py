@@ -42,17 +42,36 @@ with open(os.environ["FAKE_STARTS"], "a") as f:
 mode = os.environ.get("FAKE_MODE", "")
 if mode == "crash":
     sys.exit(3)
-time.sleep(float(os.environ.get("FAKE_LOAD_SECS", "0.3")))
+load = float(os.environ.get("FAKE_LOAD_SECS", "0.3"))
+# FAKE_MODE=preload is how real mlx_vlm.server behaves: it binds and answers
+# /v1/models at once, then loads the weights in the background; until they are
+# resident /health says model_ready=false and chats get 503 model_loading.
+# FAKE_MODE=nohealth is an older server: no /health route, bind after load.
+preload = mode == "preload"
+loaded_at = time.monotonic() + load
+if not preload:
+    time.sleep(load)
 if mode == "hang":
     time.sleep(3600)
+def ready():
+    return time.monotonic() >= loaded_at
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def send_json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
-        b = json.dumps({"data": [{"id": "fake"}]}).encode()
-        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        if self.path.startswith("/health"):
+            if mode == "nohealth":
+                return self.send_json(404, {"detail": "Not Found"})
+            return self.send_json(200, {"status": "healthy", "model_ready": ready(), "preload_in_progress": not ready()})
+        self.send_json(200, {"data": [{"id": "fake"}]})
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        if not ready():
+            return self.send_json(503, {"detail": {"code": "model_loading", "message": "Startup preloading is in progress"}})
         if req.get("stream"):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             self.close_connection = True
@@ -220,6 +239,22 @@ class TestLifecycle(Harness):
         self.assertEqual([c for c, _ in results], [200] * 32)
         self.assertEqual(len(self.start_pids()), 1)
         self.assertEqual(len({json.loads(b)["pid"] for _, b in results}), 1)
+
+    def test_first_request_waits_for_weights_not_just_the_socket(self):
+        # Real mlx_vlm.server answers /v1/models before its weights load; a
+        # supervisor that trusts that forwards the first chat into a 503
+        # model_loading (seen live against Inkling on 2026-12-03).
+        self.fake_env = {"FAKE_MODE": "preload", "FAKE_LOAD_SECS": "2.0"}
+        self.launch()
+        code, body = self.chat()
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(self.start_pids()), 1)
+
+    def test_server_without_health_route_falls_back_to_models(self):
+        self.fake_env = {"FAKE_MODE": "nohealth", "FAKE_LOAD_SECS": "0.5"}
+        self.launch()
+        code, body = self.chat()
+        self.assertEqual(code, 200, body)
 
     def test_request_during_idle_shutdown_gets_a_fresh_start(self):
         self.launch()

@@ -408,16 +408,18 @@ _ferry_launch_local_ondemand() {
 
 # _ferry_wait_http <url> <label> [timeout-seconds] [mode]
 # Poll until <url> answers, so `ferry up` reports REAL readiness instead of
-# "launched". mlx_vlm preloads inside its FastAPI lifespan, so the port does not
-# accept connections until the weights are resident — a 200 here means the lane
-# is genuinely warm, never "listening but still loading". A cold 15-18GB lane
-# legitimately takes tens of seconds. Returns 1 on timeout; callers tolerate
-# that (the lane keeps loading in the background).
+# "launched". Returns 1 on timeout; callers tolerate that (the lane keeps
+# coming up in the background). The local lane waits on the on-demand
+# supervisor's /ferry/local, which is up in well under a second; the model
+# itself loads on the first request, and the supervisor (not this wait) holds
+# that request until mlx_vlm's /health says the weights are resident. Current
+# mlx_vlm answers /v1/models BEFORE the weights load, so a 200 there is not a
+# warm-lane signal.
 #
 # mode (default "content"):
-#   content   — only a 2xx counts. The MLX lanes' /v1/models probes stay in
-#               this mode: their 200 IS the weights-resident signal, and those
-#               backends are loopback-only and never authenticated.
+#   content   — only a 2xx counts. The local lane's /ferry/local wait uses
+#               this mode (the supervisor is loopback-only, never
+#               authenticated).
 #   readiness — process-up is the question, so a 401 also counts as READY
 #               ("up, but gated by auth"): v1.22.0 can put the front door
 #               behind general_settings.master_key, and a readiness wait must

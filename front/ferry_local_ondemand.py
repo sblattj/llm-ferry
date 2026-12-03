@@ -8,8 +8,11 @@ backend of both `local-orch` and `local-sub`) and costs no GPU memory while
 idle:
 
   * the first inference request starts `mlx_vlm.server` on an internal
-    loopback port, waits (bounded) until its /v1/models answers 200 (the
-    weights-resident signal), then proxies the request, streaming included;
+    loopback port, waits (bounded) until its /health reports the weights
+    resident (model_ready, no preload in progress), then proxies the request,
+    streaming included. mlx_vlm.server answers /v1/models as soon as it binds,
+    before the weights load, so that route is only the fallback for a server
+    with no /health;
   * concurrent first requests share ONE start;
   * a start that crashes or exceeds --start-timeout fails the request with a
     clear 503 (local lanes have no cloud fallback, on purpose);
@@ -340,7 +343,6 @@ class Backend:
         self.proc = proc
         self.guard_pipe = os.fdopen(w, "wb", buffering=0)
         self.starts += 1
-        url = "/v1/models"
         while True:
             if proc.poll() is not None:
                 self._close_pipe()
@@ -350,18 +352,48 @@ class Backend:
             if time.monotonic() - t0 > self.start_timeout:
                 self._stop_proc()
                 raise StartError("the local backend was not ready after %ss; stopped it" % self.start_timeout)
-            try:
-                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
-                c.request("GET", url)
-                code = c.getresponse().status
-                c.close()
-                if 200 <= code < 300:
-                    break
-            except (OSError, http.client.HTTPException):
-                pass
+            if self._backend_ready():
+                break
             time.sleep(0.25)
         self.started_at = time.monotonic()
         log("backend ready in %.1fs (guard pid %d)" % (time.monotonic() - t0, proc.pid))
+
+    def _get(self, path):
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                c.request("GET", path)
+                resp = c.getresponse()
+                return resp.status, resp.read()
+            finally:
+                c.close()
+        except (OSError, http.client.HTTPException):
+            return None, b""
+
+    def _backend_ready(self):
+        """True once the weights are resident, not merely once the port binds.
+
+        mlx_vlm.server's /health carries model_ready and preload_in_progress;
+        until those say loaded, chats get 503 model_loading. A server without
+        /health (404) falls back to /v1/models answering 2xx.
+        """
+        code, body = self._get("/health")
+        if code is None:
+            return False
+        if 200 <= code < 300:
+            try:
+                h = json.loads(body or b"{}")
+            except ValueError:
+                h = {}
+            if not isinstance(h, dict):
+                return True
+            if h.get("preload_in_progress"):
+                return False
+            return h.get("model_ready", True) is not False
+        if code == 404:
+            code, _ = self._get("/v1/models")
+            return code is not None and 200 <= code < 300
+        return False
 
     def _stop_proc(self):
         proc = self.proc

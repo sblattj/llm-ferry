@@ -129,8 +129,10 @@ cmd_relay() {
   # Ports ferry itself owns are refused as publish targets, so an exposure can
   # never quietly shadow the inference endpoint or the share server. Built from
   # the same constants those services use — 8091 is the dashboard, which is a
-  # literal there too.
-  local reserved="$PORT,8091,$SHARE_PORT,$HF_PORT,$PROXY_PORT,$LOCAL_ORCH_PORT,$LOCAL_SUB_PORT,$LOCAL_SCHEMATRON_PORT,$SCHEMATRON_PORT,$relay_port,$VNC_PORT"
+  # literal there too; 8093 and 8100 are the retired local-sub and
+  # local-schematron ports, kept reserved so a pre-v1.55.0 server still
+  # holding one is never shadowed.
+  local reserved="$PORT,8091,$SHARE_PORT,$HF_PORT,$PROXY_PORT,$LOCAL_ORCH_PORT,8093,8100,$SCHEMATRON_PORT,$relay_port,$VNC_PORT"
 
   if (( ! foreground )); then
     local _holder _rc

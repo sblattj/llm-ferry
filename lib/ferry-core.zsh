@@ -225,26 +225,24 @@ detect_mdns_name() {
 
 # ---- Ports ----
 # In STACK mode (`ferry up --with-local` / FERRY_LOCAL=1) PORT is the ONE door clients use: litellm sits
-# there and fans out to the cloud lanes plus the two MLX backends below, which
+# there and fans out to the cloud lanes plus the MLX backends below, which
 # listen on their own ports and are NOT meant to be addressed directly by clients.
 PORT="8090"               # litellm front door — the single LAN endpoint
 SHARE_PORT="${FERRY_SHARE_PORT:-8095}"
 HF_PORT="8096"
 PROXY_PORT="8097"
 RELAY_PORT="${FERRY_RELAY_PORT:-8098}"         # reverse-expose control port — clients dial IN to publish OUT
-LOCAL_ORCH_PORT="8092"    # MLX backend for the `local-orch` lane
-LOCAL_SUB_PORT="8093"     # MLX backend for the `local-sub` lane
+LOCAL_ORCH_PORT="8092"    # MLX backend for BOTH `local-orch` and `local-sub` (one Inkling server)
+# 8093 was the separate `local-sub` backend until v1.55.0; both lane names now
+# front the one server on $LOCAL_ORCH_PORT, so nothing listens there any more.
 # Dedicated door for the schematron extraction lane (`ferry up --schematron`):
 # a scraper workload targets :8094 while the stack keeps :8090, so neither
 # door's restarts can disturb the other. 8094 is the one gap left in the
 # 8090-8099 block (only scripts/bench-spec-ab.py ever borrows it, ad hoc).
 SCHEMATRON_PORT="${FERRY_SCHEMATRON_PORT:-8094}"
-# MLX backend for the `local-schematron` lane (v1.36.0). 8100, not a gap in the
-# 8090-8099 block: that block is FULL — 8090 front, 8091 dash, 8092/8093 the two
-# older MLX lanes, 8094 the schematron door, 8095 share, 8096 HF, 8097 proxy,
-# 8098 relay, 8099 VNC. So the ferry range continues upward at 8100 rather than
-# reaching below the front door.
-LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"
+# 8100 was the `local-schematron` MLX backend in v1.36.0 to v1.54.0. The
+# lane runs off-box since v1.55.0, so nothing listens there any more; `ferry
+# down` and the relay still treat it as reserved for upgraded hosts.
 # NOTE: 8091 is deliberately skipped — `ferry dash` binds it. The stack and the
 # dashboard are meant to run together, so the lanes start above it.
 
@@ -258,41 +256,46 @@ LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"
 #                   Gemini 3.8 Flash), xhigh reasoning, Terra fallback
 #   super-flash  -> Gemini Flash Latest via OpenRouter, minimal reasoning for
 #                   compaction/title/summary; Gemini-only, no model fallback
-#   local-orch   -> Qwen3.8-27B-nvfp4 on the host GPU (+ MTP speculative draft)
-#   local-sub    -> NVIDIA Nemotron 3 Nano 30B A3B NVFP4 on the host GPU
-#   schematron   -> Schematron-8B 8-bit MLX on the host GPU (HTML→JSON)
+#   local-orch   -> Inkling 2 Mini (MLX 4-bit) on the host GPU (+ DSpark draft)
+#   local-sub    -> the SAME Inkling server: both names front one MLX process
+#   schematron   -> OpenRouter schematron-v2-turbo (HTML→JSON), off-box since v1.55.0
 #
-# The cloud lanes live in the litellm route config; the three local lanes are the
+# The cloud lanes live in the litellm route config; the local lanes are the
 # MLX servers this script launches, wired into that same config as
 # openai-compatible backends on 127.0.0.1.
 
-# Local ORCHESTRATOR lane — the "smart" local model: dense-ish 27B at nvfp4.
-# MTP speculative decoding ON with UNQUANTIZED KV @64k (see the per-lane note
-# below for the crash that rules out draft+quantized-KV).
-LOCAL_MODEL_ORCH="mlx-community/Qwen3.8-27B-nvfp4"
-LOCAL_DRAFT_ORCH="mlx-community/Qwen3.8-27B-MTP-8bit"
-
-# Local SUBAGENT lane — nemotron_h hybrid MoE (6/52 full-attention layers, 2 KV
-# heads) => ~6KB KV/token and ~3B active params, so several concurrent subagents
-# stay fast and cheap on memory. No MTP draft is published for it -> no
-# --draft-model on this lane.
-LOCAL_MODEL_SUB="mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4"
-LOCAL_DRAFT_SUB=""
-
-# Local EXTRACTION lane (v1.36.0) — the `schematron` lane runs ON-MACHINE.
-# Schematron-8B (a llama-arch fine-tune of Llama-3.1-8B specialised for
-# HTML→JSON structured extraction) at 8-bit MLX quant: ~8.5GB of weights, 32
-# layers, GQA with 8 KV heads x 128 head dim, 128k context. No MTP draft is
-# published for it -> no --draft-model on this lane.
+# The LOCAL model (v1.55.0): Inkling 2 Mini, MLX 4-bit, ~16GB of weights.
+# ONE mlx_vlm.server serves it, and both local lane names (`local-orch` and
+# `local-sub`) front that one process: the names are the client contract, the
+# model behind them is not. It replaced two separate lanes (Qwen3.8-27B-nvfp4 +
+# MTP on local-orch, Nemotron 3 Nano 30B on local-sub), which kept ~33GB
+# resident across two processes; Inkling peaks around 22GB on its own.
 #
-# The PROMPT CONTRACT is the CLIENT's job, not ferry's. Schematron expects the
-# JSON schema INSIDE the user message (system "You are a helpful assistant";
-# user = "You are going to be given a JSON schema ... The schema is as
-# follows:\n\n<schema>\n\nHere is the HTML page:\n\n<html>\n\nMAKE SURE ITS
-# VALID JSON."). ferry fronts the model verbatim and never rewrites prompts —
-# cdp-toolkit's extract_page is the caller that builds that shape.
-LOCAL_MODEL_SCHEMATRON="pchamart/schematron8B-mlx-8bit"
-LOCAL_DRAFT_SCHEMATRON=""
+# Speculative decoding: a DSpark drafter built from the base checkpoint's own
+# MTP head (`mlx_vlm.split_mtp` over thinkingmachines/Inkling-2-Mini's
+# mtp.safetensors; no published MLX drafter exists, so `ferry install` builds
+# it). Draft block size 5 measured best (2026-12-03, mlx-vlm 0.8.1, 1.9k-token
+# prompt, 3 runs each): no draft 33-41 tok/s, block 4 ~59-61, block 5 ~62,
+# block 6 ~57, block 8 ~49 in-process; 55.7 tok/s through mlx_vlm.server at
+# block 5. The drafter's own config says block 8, so the launch line must pass
+# --draft-block-size explicitly.
+LOCAL_MODEL_ORCH="${LOCAL_MODEL_ORCH:-lmstudio-community/Inkling-2-Mini-MLX-4bit}"
+# The mlx-vlm the local lane is verified against (`ferry install` pins it).
+MLX_VLM_VERSION="0.8.1"
+LOCAL_DRAFT_SOURCE="${LOCAL_DRAFT_SOURCE:-thinkingmachines/Inkling-2-Mini}"
+# A BUILT artifact, not an HF id, so it lives in ferry's own data dir rather
+# than the HF cache. Override with LOCAL_DRAFT_ORCH; set it to "" to serve the
+# model with no draft at all.
+LOCAL_DRAFT_ORCH="${LOCAL_DRAFT_ORCH-${XDG_DATA_HOME:-$HOME/.local/share}/llm-ferry/drafters/Inkling-2-Mini-DSpark}"
+LOCAL_DRAFT_BLOCK_ORCH="${LOCAL_DRAFT_BLOCK_ORCH-5}"
+
+# `local-sub` is a NAME, not a second model: it rides the same server.
+LOCAL_MODEL_SUB="$LOCAL_MODEL_ORCH"
+
+# The `schematron` extraction lane ran ON-MACHINE in v1.36.0 to v1.54.0
+# (Schematron-8B 8-bit MLX on :8100). v1.55.0 made Inkling 2 Mini the only
+# local model, so `schematron` is now a cloud deployment in the route config
+# (OpenRouter schematron-v2-turbo) and ferry launches nothing for it.
 
 # Back-compat: the single-lane `--local` flag predates the stack and still means
 # "serve the local orchestrator model on its own".
@@ -308,46 +311,30 @@ LOCAL_DRAFT="$LOCAL_DRAFT_ORCH"
 # 56GB, idled at 35GB, and decoded ~60% faster (32 vs 20 tok/s at 64k context).
 # Set any of these to "" to drop the flag from the launch line.
 #
-# STACK MODE runs ALL THREE local lanes at these same generous settings (~15GB +
-# ~18GB + ~8.5GB of resident weights before any KV — v1.36.0 added the third).
+# STACK MODE runs the one local MLX server (Inkling, ~16GB of resident weights
+# before any KV).
 # That is a deliberate choice for best single-lane latency; the tradeoff is that
 # simultaneously-busy deep-context lanes CAN approach the wired ceiling. Watch it
 # with `ferry status`, and shrink a lane by exporting the per-lane overrides below.
-LOCAL_KV_BITS="4"         # --kv-bits: 4-bit KV cache quant (weights stay nvfp4)
+LOCAL_KV_BITS="4"         # --kv-bits: 4-bit KV cache quant (weights keep their own quant)
 LOCAL_MAX_KV="131072"     # --max-kv-size: prompt+max_tokens over this => clean 400, not OOM
 LOCAL_MAX_SEQS="4"        # --max-num-seqs: max concurrent sequences (subagent fan-out)
 LOCAL_APC_BLOCKS="512"    # APC_NUM_BLOCKS: retained prefix-pool size (x16 tokens)
 
-# Per-lane overrides — export any of these to govern ONE lane without touching the
-# other (e.g. LOCAL_SUB_MAX_KV=65536 to shrink the subagent lane's context budget).
+# Per-lane overrides: export any of these to govern ONE server without touching
+# the other (e.g. LOCAL_ORCH_MAX_KV=32768 to shrink the local lane's context).
 #
-# local-orch runs MTP speculative decoding + UNQUANTIZED KV @64k (measured
-# 2026-08-25): the draft-verify path crashes on any quantized cache (tuple keys,
-# AttributeError — turn 2 of every conversation 500s), but draft + full KV is
-# stable (3/3 cache-hit requests 200) and decodes ~53% faster (37.8 vs 24.8
-# tok/s). Full KV @64k = 16GB (256KB/token, 64 layers x 4 kv heads x 256 dim).
-# To revert to the quantized no-draft lane: LOCAL_DRAFT_ORCH="" + kv-bits 4.
-LOCAL_ORCH_KV_BITS=""
-LOCAL_ORCH_MAX_KV="65536"
+# The local server runs speculative decoding + UNQUANTIZED KV @64k. Draft-verify
+# and a quantized cache do not mix (measured 2026-08-25 on the previous model:
+# turn 2 of every conversation 500'd with tuple keys / AttributeError), so the
+# kv-bits flag stays off while a draft is set. To serve without the draft:
+# LOCAL_DRAFT_ORCH="" (then LOCAL_ORCH_KV_BITS=4 is safe again). max-num-seqs
+# stays 4: `local-sub` fan-out shares this server now, so concurrent agents
+# queue here rather than on a second process.
+LOCAL_ORCH_KV_BITS="${LOCAL_ORCH_KV_BITS-}"
+LOCAL_ORCH_MAX_KV="${LOCAL_ORCH_MAX_KV:-65536}"
 LOCAL_ORCH_MAX_SEQS="${LOCAL_ORCH_MAX_SEQS:-$LOCAL_MAX_SEQS}"
 LOCAL_ORCH_APC_BLOCKS="${LOCAL_ORCH_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
-LOCAL_SUB_KV_BITS="${LOCAL_SUB_KV_BITS:-$LOCAL_KV_BITS}"
-LOCAL_SUB_MAX_KV="${LOCAL_SUB_MAX_KV:-$LOCAL_MAX_KV}"
-LOCAL_SUB_MAX_SEQS="${LOCAL_SUB_MAX_SEQS:-$LOCAL_MAX_SEQS}"
-LOCAL_SUB_APC_BLOCKS="${LOCAL_SUB_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
-# local-schematron runs UNQUANTIZED KV at the model's full 128k context. The
-# arithmetic is why that is affordable: 32 layers x 8 kv heads x 128 head dim x
-# 2 (K and V) x 2 bytes = 131 KB/token, so a full 128k stream is ~17GB of KV in
-# the worst case and a realistic single-page extraction is a small fraction of
-# that. Quantizing the cache would buy little and cost extraction fidelity on a
-# lane whose entire job is verbatim copying out of the prompt. max-num-seqs is
-# 2, not 4: this lane's prompts are whole HTML pages (deep prefill, shallow
-# decode), so admitting many concurrent extractions grows KV far faster than it
-# grows throughput.
-LOCAL_SCHEMATRON_KV_BITS=""
-LOCAL_SCHEMATRON_MAX_KV="${LOCAL_SCHEMATRON_MAX_KV:-131072}"
-LOCAL_SCHEMATRON_MAX_SEQS="${LOCAL_SCHEMATRON_MAX_SEQS:-2}"
-LOCAL_SCHEMATRON_APC_BLOCKS="${LOCAL_SCHEMATRON_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
 MDNS_NAME="$(detect_mdns_name)"
 
 # Default cloud model for `ferry serve --cloud`.
@@ -412,10 +399,8 @@ LOG_DIR="${TMPDIR:-/tmp}/ferry-logs"
 mkdir -p "$LOG_DIR"
 LOCAL_LOG="$LOG_DIR/local-gpu-$PORT.log"
 CLOUD_LOG="$LOG_DIR/cloud-proxy-$PORT.log"
-# Stack mode gives each MLX lane its own log so a crash is attributable to a lane.
+# Stack mode gives the MLX server its own log, apart from the front door's.
 LOCAL_ORCH_LOG="$LOG_DIR/local-orch-$LOCAL_ORCH_PORT.log"
-LOCAL_SUB_LOG="$LOG_DIR/local-sub-$LOCAL_SUB_PORT.log"
-LOCAL_SCHEMATRON_LOG="$LOG_DIR/local-schematron-$LOCAL_SCHEMATRON_PORT.log"
 SHARE_LOG="$LOG_DIR/share-$SHARE_PORT.log"
 
 # Client telemetry (`ferry msg` / `ferry log` -> the share server's /hq) lands here.

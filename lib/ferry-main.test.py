@@ -150,7 +150,8 @@ class DispatcherHelpGuard(unittest.TestCase):
         self.assertNotIn("Publish this machine's sshd", proc.stdout)  # not expose-tmux's
         proc, _ = self.run_ferry("up", "-h")
         self.assertIn("Options for 'up':", proc.stdout)
-        self.assertIn("--local-schematron", proc.stdout)
+        self.assertIn("--schematron", proc.stdout)
+        self.assertNotIn("--local-schematron", proc.stdout)  # retired in v1.55.0
         proc, _ = self.run_ferry("fleet", "use", "--help")
         self.assertIn("ferry fleet use --clear", proc.stdout)
         proc, _ = self.run_ferry("claude", "--help")

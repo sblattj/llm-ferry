@@ -230,26 +230,24 @@ detect_mdns_name() {
 
 # ---- Ports ----
 # In STACK mode (`ferry up --with-local` / FERRY_LOCAL=1) PORT is the ONE door clients use: litellm sits
-# there and fans out to the cloud lanes plus the two MLX backends below, which
+# there and fans out to the cloud lanes plus the MLX backends below, which
 # listen on their own ports and are NOT meant to be addressed directly by clients.
 PORT="8090"               # litellm front door — the single LAN endpoint
 SHARE_PORT="${FERRY_SHARE_PORT:-8095}"
 HF_PORT="8096"
 PROXY_PORT="8097"
 RELAY_PORT="${FERRY_RELAY_PORT:-8098}"         # reverse-expose control port — clients dial IN to publish OUT
-LOCAL_ORCH_PORT="8092"    # MLX backend for the `local-orch` lane
-LOCAL_SUB_PORT="8093"     # MLX backend for the `local-sub` lane
+LOCAL_ORCH_PORT="8092"    # MLX backend for BOTH `local-orch` and `local-sub` (one Inkling server)
+# 8093 was the separate `local-sub` backend until v1.55.0; both lane names now
+# front the one server on $LOCAL_ORCH_PORT, so nothing listens there any more.
 # Dedicated door for the schematron extraction lane (`ferry up --schematron`):
 # a scraper workload targets :8094 while the stack keeps :8090, so neither
 # door's restarts can disturb the other. 8094 is the one gap left in the
 # 8090-8099 block (only scripts/bench-spec-ab.py ever borrows it, ad hoc).
 SCHEMATRON_PORT="${FERRY_SCHEMATRON_PORT:-8094}"
-# MLX backend for the `local-schematron` lane (v1.36.0). 8100, not a gap in the
-# 8090-8099 block: that block is FULL — 8090 front, 8091 dash, 8092/8093 the two
-# older MLX lanes, 8094 the schematron door, 8095 share, 8096 HF, 8097 proxy,
-# 8098 relay, 8099 VNC. So the ferry range continues upward at 8100 rather than
-# reaching below the front door.
-LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"
+# 8100 was the `local-schematron` MLX backend in v1.36.0 to v1.54.0. The
+# lane runs off-box since v1.55.0, so nothing listens there any more; `ferry
+# down` and the relay still treat it as reserved for upgraded hosts.
 # NOTE: 8091 is deliberately skipped — `ferry dash` binds it. The stack and the
 # dashboard are meant to run together, so the lanes start above it.
 
@@ -263,41 +261,46 @@ LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"
 #                   Gemini 3.8 Flash), xhigh reasoning, Terra fallback
 #   super-flash  -> Gemini Flash Latest via OpenRouter, minimal reasoning for
 #                   compaction/title/summary; Gemini-only, no model fallback
-#   local-orch   -> Qwen3.8-27B-nvfp4 on the host GPU (+ MTP speculative draft)
-#   local-sub    -> NVIDIA Nemotron 3 Nano 30B A3B NVFP4 on the host GPU
-#   schematron   -> Schematron-8B 8-bit MLX on the host GPU (HTML→JSON)
+#   local-orch   -> Inkling 2 Mini (MLX 4-bit) on the host GPU (+ DSpark draft)
+#   local-sub    -> the SAME Inkling server: both names front one MLX process
+#   schematron   -> OpenRouter schematron-v2-turbo (HTML→JSON), off-box since v1.55.0
 #
-# The cloud lanes live in the litellm route config; the three local lanes are the
+# The cloud lanes live in the litellm route config; the local lanes are the
 # MLX servers this script launches, wired into that same config as
 # openai-compatible backends on 127.0.0.1.
 
-# Local ORCHESTRATOR lane — the "smart" local model: dense-ish 27B at nvfp4.
-# MTP speculative decoding ON with UNQUANTIZED KV @64k (see the per-lane note
-# below for the crash that rules out draft+quantized-KV).
-LOCAL_MODEL_ORCH="mlx-community/Qwen3.8-27B-nvfp4"
-LOCAL_DRAFT_ORCH="mlx-community/Qwen3.8-27B-MTP-8bit"
-
-# Local SUBAGENT lane — nemotron_h hybrid MoE (6/52 full-attention layers, 2 KV
-# heads) => ~6KB KV/token and ~3B active params, so several concurrent subagents
-# stay fast and cheap on memory. No MTP draft is published for it -> no
-# --draft-model on this lane.
-LOCAL_MODEL_SUB="mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4"
-LOCAL_DRAFT_SUB=""
-
-# Local EXTRACTION lane (v1.36.0) — the `schematron` lane runs ON-MACHINE.
-# Schematron-8B (a llama-arch fine-tune of Llama-3.1-8B specialised for
-# HTML→JSON structured extraction) at 8-bit MLX quant: ~8.5GB of weights, 32
-# layers, GQA with 8 KV heads x 128 head dim, 128k context. No MTP draft is
-# published for it -> no --draft-model on this lane.
+# The LOCAL model (v1.55.0): Inkling 2 Mini, MLX 4-bit, ~16GB of weights.
+# ONE mlx_vlm.server serves it, and both local lane names (`local-orch` and
+# `local-sub`) front that one process: the names are the client contract, the
+# model behind them is not. It replaced two separate lanes (Qwen3.8-27B-nvfp4 +
+# MTP on local-orch, Nemotron 3 Nano 30B on local-sub), which kept ~33GB
+# resident across two processes; Inkling peaks around 22GB on its own.
 #
-# The PROMPT CONTRACT is the CLIENT's job, not ferry's. Schematron expects the
-# JSON schema INSIDE the user message (system "You are a helpful assistant";
-# user = "You are going to be given a JSON schema ... The schema is as
-# follows:\n\n<schema>\n\nHere is the HTML page:\n\n<html>\n\nMAKE SURE ITS
-# VALID JSON."). ferry fronts the model verbatim and never rewrites prompts —
-# cdp-toolkit's extract_page is the caller that builds that shape.
-LOCAL_MODEL_SCHEMATRON="pchamart/schematron8B-mlx-8bit"
-LOCAL_DRAFT_SCHEMATRON=""
+# Speculative decoding: a DSpark drafter built from the base checkpoint's own
+# MTP head (`mlx_vlm.split_mtp` over thinkingmachines/Inkling-2-Mini's
+# mtp.safetensors; no published MLX drafter exists, so `ferry install` builds
+# it). Draft block size 5 measured best (2026-12-03, mlx-vlm 0.8.1, 1.9k-token
+# prompt, 3 runs each): no draft 33-41 tok/s, block 4 ~59-61, block 5 ~62,
+# block 6 ~57, block 8 ~49 in-process; 55.7 tok/s through mlx_vlm.server at
+# block 5. The drafter's own config says block 8, so the launch line must pass
+# --draft-block-size explicitly.
+LOCAL_MODEL_ORCH="${LOCAL_MODEL_ORCH:-lmstudio-community/Inkling-2-Mini-MLX-4bit}"
+# The mlx-vlm the local lane is verified against (`ferry install` pins it).
+MLX_VLM_VERSION="0.8.1"
+LOCAL_DRAFT_SOURCE="${LOCAL_DRAFT_SOURCE:-thinkingmachines/Inkling-2-Mini}"
+# A BUILT artifact, not an HF id, so it lives in ferry's own data dir rather
+# than the HF cache. Override with LOCAL_DRAFT_ORCH; set it to "" to serve the
+# model with no draft at all.
+LOCAL_DRAFT_ORCH="${LOCAL_DRAFT_ORCH-${XDG_DATA_HOME:-$HOME/.local/share}/llm-ferry/drafters/Inkling-2-Mini-DSpark}"
+LOCAL_DRAFT_BLOCK_ORCH="${LOCAL_DRAFT_BLOCK_ORCH-5}"
+
+# `local-sub` is a NAME, not a second model: it rides the same server.
+LOCAL_MODEL_SUB="$LOCAL_MODEL_ORCH"
+
+# The `schematron` extraction lane ran ON-MACHINE in v1.36.0 to v1.54.0
+# (Schematron-8B 8-bit MLX on :8100). v1.55.0 made Inkling 2 Mini the only
+# local model, so `schematron` is now a cloud deployment in the route config
+# (OpenRouter schematron-v2-turbo) and ferry launches nothing for it.
 
 # Back-compat: the single-lane `--local` flag predates the stack and still means
 # "serve the local orchestrator model on its own".
@@ -313,46 +316,30 @@ LOCAL_DRAFT="$LOCAL_DRAFT_ORCH"
 # 56GB, idled at 35GB, and decoded ~60% faster (32 vs 20 tok/s at 64k context).
 # Set any of these to "" to drop the flag from the launch line.
 #
-# STACK MODE runs ALL THREE local lanes at these same generous settings (~15GB +
-# ~18GB + ~8.5GB of resident weights before any KV — v1.36.0 added the third).
+# STACK MODE runs the one local MLX server (Inkling, ~16GB of resident weights
+# before any KV).
 # That is a deliberate choice for best single-lane latency; the tradeoff is that
 # simultaneously-busy deep-context lanes CAN approach the wired ceiling. Watch it
 # with `ferry status`, and shrink a lane by exporting the per-lane overrides below.
-LOCAL_KV_BITS="4"         # --kv-bits: 4-bit KV cache quant (weights stay nvfp4)
+LOCAL_KV_BITS="4"         # --kv-bits: 4-bit KV cache quant (weights keep their own quant)
 LOCAL_MAX_KV="131072"     # --max-kv-size: prompt+max_tokens over this => clean 400, not OOM
 LOCAL_MAX_SEQS="4"        # --max-num-seqs: max concurrent sequences (subagent fan-out)
 LOCAL_APC_BLOCKS="512"    # APC_NUM_BLOCKS: retained prefix-pool size (x16 tokens)
 
-# Per-lane overrides — export any of these to govern ONE lane without touching the
-# other (e.g. LOCAL_SUB_MAX_KV=65536 to shrink the subagent lane's context budget).
+# Per-lane overrides: export any of these to govern ONE server without touching
+# the other (e.g. LOCAL_ORCH_MAX_KV=32768 to shrink the local lane's context).
 #
-# local-orch runs MTP speculative decoding + UNQUANTIZED KV @64k (measured
-# 2026-08-25): the draft-verify path crashes on any quantized cache (tuple keys,
-# AttributeError — turn 2 of every conversation 500s), but draft + full KV is
-# stable (3/3 cache-hit requests 200) and decodes ~53% faster (37.8 vs 24.8
-# tok/s). Full KV @64k = 16GB (256KB/token, 64 layers x 4 kv heads x 256 dim).
-# To revert to the quantized no-draft lane: LOCAL_DRAFT_ORCH="" + kv-bits 4.
-LOCAL_ORCH_KV_BITS=""
-LOCAL_ORCH_MAX_KV="65536"
+# The local server runs speculative decoding + UNQUANTIZED KV @64k. Draft-verify
+# and a quantized cache do not mix (measured 2026-08-25 on the previous model:
+# turn 2 of every conversation 500'd with tuple keys / AttributeError), so the
+# kv-bits flag stays off while a draft is set. To serve without the draft:
+# LOCAL_DRAFT_ORCH="" (then LOCAL_ORCH_KV_BITS=4 is safe again). max-num-seqs
+# stays 4: `local-sub` fan-out shares this server now, so concurrent agents
+# queue here rather than on a second process.
+LOCAL_ORCH_KV_BITS="${LOCAL_ORCH_KV_BITS-}"
+LOCAL_ORCH_MAX_KV="${LOCAL_ORCH_MAX_KV:-65536}"
 LOCAL_ORCH_MAX_SEQS="${LOCAL_ORCH_MAX_SEQS:-$LOCAL_MAX_SEQS}"
 LOCAL_ORCH_APC_BLOCKS="${LOCAL_ORCH_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
-LOCAL_SUB_KV_BITS="${LOCAL_SUB_KV_BITS:-$LOCAL_KV_BITS}"
-LOCAL_SUB_MAX_KV="${LOCAL_SUB_MAX_KV:-$LOCAL_MAX_KV}"
-LOCAL_SUB_MAX_SEQS="${LOCAL_SUB_MAX_SEQS:-$LOCAL_MAX_SEQS}"
-LOCAL_SUB_APC_BLOCKS="${LOCAL_SUB_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
-# local-schematron runs UNQUANTIZED KV at the model's full 128k context. The
-# arithmetic is why that is affordable: 32 layers x 8 kv heads x 128 head dim x
-# 2 (K and V) x 2 bytes = 131 KB/token, so a full 128k stream is ~17GB of KV in
-# the worst case and a realistic single-page extraction is a small fraction of
-# that. Quantizing the cache would buy little and cost extraction fidelity on a
-# lane whose entire job is verbatim copying out of the prompt. max-num-seqs is
-# 2, not 4: this lane's prompts are whole HTML pages (deep prefill, shallow
-# decode), so admitting many concurrent extractions grows KV far faster than it
-# grows throughput.
-LOCAL_SCHEMATRON_KV_BITS=""
-LOCAL_SCHEMATRON_MAX_KV="${LOCAL_SCHEMATRON_MAX_KV:-131072}"
-LOCAL_SCHEMATRON_MAX_SEQS="${LOCAL_SCHEMATRON_MAX_SEQS:-2}"
-LOCAL_SCHEMATRON_APC_BLOCKS="${LOCAL_SCHEMATRON_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
 MDNS_NAME="$(detect_mdns_name)"
 
 # Default cloud model for `ferry serve --cloud`.
@@ -417,10 +404,8 @@ LOG_DIR="${TMPDIR:-/tmp}/ferry-logs"
 mkdir -p "$LOG_DIR"
 LOCAL_LOG="$LOG_DIR/local-gpu-$PORT.log"
 CLOUD_LOG="$LOG_DIR/cloud-proxy-$PORT.log"
-# Stack mode gives each MLX lane its own log so a crash is attributable to a lane.
+# Stack mode gives the MLX server its own log, apart from the front door's.
 LOCAL_ORCH_LOG="$LOG_DIR/local-orch-$LOCAL_ORCH_PORT.log"
-LOCAL_SUB_LOG="$LOG_DIR/local-sub-$LOCAL_SUB_PORT.log"
-LOCAL_SCHEMATRON_LOG="$LOG_DIR/local-schematron-$LOCAL_SCHEMATRON_PORT.log"
 SHARE_LOG="$LOG_DIR/share-$SHARE_PORT.log"
 
 # Client telemetry (`ferry msg` / `ferry log` -> the share server's /hq) lands here.
@@ -527,8 +512,8 @@ Usage:
 
 Commands:
   install            Install uv, litellm, and link globally (+ mlx-vlm on macOS)
-                        ferry install [--with-local]   # --with-local: also download the ~42 GB of
-                                                       local MLX models (or set FERRY_LOCAL=1)
+                        ferry install [--with-local]   # --with-local: also download the ~16 GB
+                                                       local MLX model (or set FERRY_LOCAL=1)
   up                 [Host] Start the cloud lanes (default) or, on opt-in, the local GPU lanes too
                         ferry up [--with-local]   # --with-local (or FERRY_LOCAL=1) adds the 3 MLX lanes
   down               [Host] Stop all running servers (local, cloud, sharing)
@@ -656,8 +641,8 @@ Encrypted transfer over an UNTRUSTED channel (no LAN required):
                        ferry pickup <blob> [--to PATH] [--pass-file FILE]
 
 Options for 'up':
-  (no flags)         The CLOUD lanes only (:$PORT). The three local GPU lanes below
-                       (local-orch, local-sub, schematron: ~42 GB of MLX weights) are
+  (no flags)         The CLOUD lanes only (:$PORT). The two local GPU lanes below
+                       (local-orch, local-sub: one ~16 GB Inkling server) are
                        OFF unless you opt in: --with-local / -a / --all / --stack, or
                        FERRY_LOCAL=1 (shell or ~/.config/ferry/secrets.env), which
                        makes a no-flag 'ferry up' the full stack. THE FULL STACK is
@@ -666,33 +651,23 @@ Options for 'up':
                        medium       cloud  GPT-5.6 Terra (ChatGPT subscription), OpenRouter Terra fallback
                        flash        cloud  GPT-5.6 Luna (OpenRouter), Gemini/Terra fallbacks
                        super-flash  cloud  Gemini Flash Latest (OpenRouter), Gemini-only; no model fallback
-                       schematron   GPU    HTML→JSON extraction, ON-MACHINE ($LOCAL_MODEL_SCHEMATRON);
+                       schematron   cloud  HTML→JSON extraction (OpenRouter schematron-v2-turbo);
                                              temperature 0, no fallback
-                       schematron-cloud  cloud  the same job off-box (OpenRouter
-                                             schematron-v2-turbo), BY NAME ONLY
+                       schematron-cloud  cloud  the same model, kept as a lane for v1.36.0 clients
                        local-orch   GPU    $LOCAL_MODEL_ORCH
-                       local-sub    GPU    $LOCAL_MODEL_SUB
-                     The GPU lanes run on internal ports
-                     $LOCAL_ORCH_PORT/$LOCAL_SUB_PORT/$LOCAL_SCHEMATRON_PORT; clients only ever
-                     address :$PORT and pick a lane by name. The cloud extractor
-                     is still reachable, as its own lane 'schematron-cloud' —
-                     nothing falls back to it from 'schematron'.
+                       local-sub    GPU    the same server as local-orch (one model, two names)
+                     The GPU lanes share one internal port, $LOCAL_ORCH_PORT;
+                     clients only ever address :$PORT and pick a lane by name.
   -a, --all, --stack, --with-local
-                     The FULL STACK: cloud lanes + the three local GPU lanes
+                     The FULL STACK: cloud lanes + the two local GPU lanes
                        (explicit opt-in; same as a no-flag 'ferry up' when FERRY_LOCAL=1)
   -l, --local, --local-orch
                      Launch ONLY the local orchestrator lane ($LOCAL_MODEL_ORCH)
                        [macOS / Apple Silicon only]
   -s, --sub, --local-sub
-                     Launch ONLY the local subagent lane ($LOCAL_MODEL_SUB)
+                     Same as --local-orch: one $LOCAL_MODEL_ORCH server backs both names
                        [macOS / Apple Silicon only]
-  --local-schematron Launch ONLY the local extraction lane ($LOCAL_MODEL_SCHEMATRON),
-                       raw on the target port with NO litellm in front — address it
-                       by its HuggingFace id, not by the 'schematron' lane name.
-                       For the lane NAME, use --schematron (a litellm door) or the
-                       full stack.  [macOS / Apple Silicon only]
-  -o, --orch         Alias of --local-orch. NOTE: the orchestrator lane is now Qwen;
-                       Nemotron moved to --local-sub.
+  -o, --orch         Alias of --local-orch.
   -c, --cloud        Proxy to default cloud model ($DEFAULT_CLOUD_MODEL)
   -m, --model <id>   Proxy directly to any specific LiteLLM cloud model string
   -r, --route        Serve only the CLOUD lanes (orch + flash) from the litellm config
@@ -701,20 +676,17 @@ Options for 'up':
                         (default :$SCHEMATRON_PORT): a filtered copy of the route
                         config with just the schematron deployment, so a scraper
                         workload runs alongside the main stack without touching :$PORT.
-                        Since v1.36.0 it also starts the lane's local MLX backend on
-                        :$LOCAL_SCHEMATRON_PORT — or REUSES it untouched if the main
-                        stack already has it warm.
+                        The lane runs off-box, so this door needs no GPU.
    -i, --interactive  Interactive lane/model selection catalog. If the Gemini list is
                         unavailable it falls back to the CLOUD lanes, never a local lane
   -p, --port <port>  Override listening port [default: $PORT]
 
 Examples:
   ferry up             # Cloud lanes only on :$PORT (no GPU weights resident); FERRY_LOCAL=1 = full stack
-  ferry up --with-local # The full stack: cloud + local-orch + local-sub + schematron on :$PORT
+  ferry up --with-local # The full stack: cloud lanes + local-orch + local-sub on :$PORT
   ferry up --route     # Cloud lanes only, explicitly (same as the no-flag default)
   ferry up --schematron # The extraction lane alone, on its own door (:$SCHEMATRON_PORT)
-  ferry up --local-sub # Just the Nemotron subagent lane, alone on :$PORT
-  ferry up --local-schematron  # Just the Schematron-8B extraction lane, alone on :$PORT
+  ferry up --local-sub # Just the local Inkling lane (same as --local-orch), alone on :$PORT
   ferry up -i          # Interactive catalog (query Gemini's live model list)
   ferry dash --open    # Open the live route-proxy dashboard in your browser
   ferry status         # Per-lane health, memory, and served lane names
@@ -725,68 +697,58 @@ EOF
 
 # ----------------- COMMANDS -----------------
 
-# _ferry_patch_nemotron_batching — make the `local-sub` lane actually answer.
+# _ferry_build_local_drafter: build the local lane's DSpark speculative drafter.
 #
-# mlx-vlm's continuous-batching engine (generate/ar.py) passes BOTH `input_ids`
-# and `inputs_embeds` on every request, but the `nemotron_h` backbone requires
-# exactly one and raises `ValueError: Provide exactly one of inputs or
-# inputs_embeds`. Unpatched, EVERY request to the Nemotron lane fails — the lane
-# starts, reports healthy, and 500s on first use.
+# No MLX drafter for Inkling 2 Mini is published, but the base checkpoint ships
+# its MTP head as a separate `mtp.safetensors`, and mlx-vlm (>= 0.8.1) turns
+# that into a standalone drafter with `mlx_vlm.split_mtp`. This fetches ONLY the
+# four files the splitter reads (~1 GB, not the ~50 GB bf16 checkpoint) into a
+# temp dir, splits into $LOCAL_DRAFT_ORCH, and removes the temp dir.
 #
-# The fix is two lines in LanguageModel.__call__: prefer inputs_embeds when it is
-# present. This runs on every `ferry install` because `uv tool install --force`
-# rewrites site-packages and discards the previous patch.
-#
-# Idempotent and fail-soft by design: it no-ops when already patched, no-ops when
-# the upstream shape changes (i.e. when the bug is fixed), and never fails the
-# install — a missing patch costs one lane, a broken install costs all of them.
-_ferry_patch_nemotron_batching() {
-  echo ">>> Patching mlx-vlm nemotron_h for continuous batching (local-sub lane)..."
-  python3 - <<'PYEOF' || echo "    (patch step skipped; local-sub may 500 on every request)"
-import glob, os, sys
-
-CANDIDATES = []
-# The uv-managed tool venv is the path `ferry install` creates.
-CANDIDATES += glob.glob(os.path.expanduser(
-    "~/.local/share/uv/tools/mlx-vlm/lib/python*/site-packages/mlx_vlm/models/nemotron_h/language.py"))
-# Fall back to any importable mlx_vlm (pip/conda installs).
-try:
-    import mlx_vlm  # noqa
-    CANDIDATES.append(os.path.join(os.path.dirname(mlx_vlm.__file__),
-                                   "models", "nemotron_h", "language.py"))
-except Exception:
-    pass
-
-path = next((c for c in CANDIDATES if os.path.exists(c)), None)
-if not path:
-    print("    nemotron_h/language.py not found - nothing to patch.")
-    sys.exit(0)
-
-src = open(path).read()
-ANCHOR = "        out = self.backbone(inputs, cache=cache, inputs_embeds=inputs_embeds)"
-GUARD = "        if inputs_embeds is not None:\n            inputs = None\n"
-
-if GUARD in src:
-    print(f"    Already patched: {path}")
-    sys.exit(0)
-if ANCHOR not in src:
-    # Upstream changed this call site - most likely the bug is fixed. Do not
-    # guess at a new insertion point; leave the file alone.
-    print(f"    Upstream shape changed (anchor absent) - leaving {path} untouched.")
-    sys.exit(0)
-
-patched = src.replace(ANCHOR,
-    "        # Continuous batching (generate/ar.py) always passes BOTH input_ids and\n"
-    "        # inputs_embeds (it runs on embeddings); the backbone requires exactly\n"
-    "        # one, so defer to inputs_embeds whenever it is present.\n"
-    + GUARD + ANCHOR, 1)
-open(path, "w").write(patched)
-print(f"    Patched: {path}")
-PYEOF
+# Idempotent: an existing drafter (model.safetensors + config.json) is kept, so
+# re-running `ferry install` costs nothing. Fail-soft: a failed build leaves the
+# lane serving without a draft (slower, still correct) and never fails the install.
+_ferry_build_local_drafter() {
+  local out="$LOCAL_DRAFT_ORCH" src="$LOCAL_DRAFT_SOURCE"
+  if [[ -z "$out" ]]; then
+    echo ">>> LOCAL_DRAFT_ORCH is empty: the local lane runs without a draft; nothing to build."
+    return 0
+  fi
+  if [[ -f "$out/model.safetensors" && -f "$out/config.json" ]]; then
+    echo ">>> Local drafter already built: $out"
+    return 0
+  fi
+  local py
+  py="$(uv tool dir 2>/dev/null)/mlx-vlm/bin/python"
+  if [[ ! -x "$py" ]]; then
+    echo "    (drafter build skipped: no mlx-vlm tool python at $py; the lane runs without a draft)"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ferry-drafter.XXXXXX")" || return 0
+  echo ">>> Building the local drafter from $src (mtp.safetensors -> $out)..."
+  local -a files=(config.json mtp.safetensors tokenizer.json tokenizer_config.json)
+  local ok=1
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$src" "${files[@]}" --local-dir "$tmp" >/dev/null || ok=0
+  else
+    uv run --with huggingface_hub huggingface-cli download "$src" "${files[@]}" --local-dir "$tmp" >/dev/null || ok=0
+  fi
+  if (( ok )); then
+    mkdir -p "${out:h}"
+    "$py" -m mlx_vlm.split_mtp --model "$tmp" --output "$out" || ok=0
+  fi
+  rm -rf -- "${tmp:?}"
+  if (( ok )); then
+    echo "    Built: $out"
+  else
+    echo "    (drafter build failed; the local lane serves without a draft until 'ferry install --with-local' succeeds)"
+  fi
+  return 0
 }
 
 cmd_install() {
-  # Local models (~42 GB of MLX weights) are OPT-IN: they download only with
+  # Local models (~16 GB of MLX weights + a ~0.6 GB drafter) are OPT-IN: they download only with
   # `ferry install --with-local` or FERRY_LOCAL=1 (env or secrets.env).
   local with_local=0
   _ferry_local_enabled && with_local=1
@@ -814,9 +776,12 @@ cmd_install() {
   fi
 
   # Install mlx-vlm (macOS / Apple Silicon only — this is the local GPU serving path).
+  # Pinned: the local lane's model (inkling2) and its drafter (split_mtp,
+  # --draft-block-size) need >= 0.8.1, and an unpinned install drifts to
+  # whatever shipped last night.
   if (( IS_MAC )); then
-    echo ">>> Installing 'mlx-vlm' via uv..."
-    uv tool install mlx-vlm --with jinja2 --force
+    echo ">>> Installing 'mlx-vlm==$MLX_VLM_VERSION' via uv..."
+    uv tool install "mlx-vlm==$MLX_VLM_VERSION" --with jinja2 --force
   fi
 
   # Install litellm for cloud proxying.
@@ -839,7 +804,7 @@ cmd_install() {
   # Download default local models (macOS only — Linux has no local MLX serving)
   # — and only on an explicit opt-in. mlx-vlm itself (a small tool install,
   # above) stays unconditional so `ferry up --with-local` works the moment the
-  # operator opts in; the ~42 GB of weights and the nemotron patch do not.
+  # operator opts in; the ~16 GB of weights and the drafter build do not.
   if (( IS_MAC && ! with_local )); then
     echo ">>> Skipping local model downloads (local GPU lanes are opt-in)."
     echo "    To fetch them: ferry install --with-local   (or set FERRY_LOCAL=1)"
@@ -855,17 +820,11 @@ cmd_install() {
         uv run huggingface-cli download "$model_id"
       fi
     }
-    echo ">>> Fetching Model 1: Qwen 3.8-27B nvfp4 (the local-orch lane)"
-    download_model "$LOCAL_MODEL"
-    echo ">>> Fetching Model 2: Qwen 3.8-27B MTP speculative drafter, 8-bit (local-orch)"
-    download_model "$LOCAL_DRAFT"
-    echo ">>> Fetching Model 3: NVIDIA Nemotron 3 Nano 30B A3B NVFP4 (the local-sub lane)"
-    download_model "$LOCAL_MODEL_SUB"
-
-    # The local-sub lane is unusable without this patch — see the function's
-    # comment. It MUST run after `uv tool install mlx-vlm --force` above, which
-    # replaces site-packages and therefore discards any previous patch.
-    _ferry_patch_nemotron_batching
+    echo ">>> Fetching the local model: Inkling 2 Mini, MLX 4-bit (local-orch + local-sub)"
+    download_model "$LOCAL_MODEL_ORCH"
+    # The speculative drafter is BUILT, not downloaded; see the function's
+    # comment. It needs the mlx-vlm installed above (split_mtp).
+    _ferry_build_local_drafter
   else
     echo ">>> Linux detected: skipping mlx-vlm and local model downloads."
     echo "    Local GPU serving is macOS / Apple Silicon only. On Linux, serve via"
@@ -914,7 +873,7 @@ cmd_install() {
   echo "    Ensure ~/.local/bin is in your PATH. Run: ferry --help"
   echo "================================================================="
 }
-# Local GPU lanes (local-orch, local-sub, local-schematron: ~42 GB of MLX
+# Local GPU lanes (local-orch + local-sub on one Inkling server, ~16 GB of MLX
 # weights) are OPT-IN. This is the single predicate for the persistent opt-in:
 # FERRY_LOCAL=1 in the host shell or in ~/.config/ferry/secrets.env (ferry-core
 # sources that file at startup, exactly like GEMINI_API_KEY). Only the literal
@@ -1002,10 +961,8 @@ options = []
 # Option 1 is the CLOUD lanes (the safe default: Enter, no tty, or a bad number
 # all land here). The local GPU lanes below are opt-in: choosing one is explicit.
 options.append(("route", "CLOUD LANES - heavy/medium/flash/super-flash via litellm, one endpoint (no GPU weights resident)"))
-options.append(("stack", "FULL STACK (opt-in, ~42GB of weights) - cloud lanes + local-orch + local-sub + schematron (GPU), one endpoint"))
-options.append(("local-orch", "Local GPU Qwen 3.8-27B nvfp4 only (local-orch lane, APC + speculative MTP)"))
-options.append(("local-sub", "Local GPU NVIDIA Nemotron 3 Nano 30B A3B NVFP4 only (local-sub lane)"))
-options.append(("local-schematron", "Local GPU Schematron-8B 8-bit only (local-schematron lane, HTML->JSON)"))
+options.append(("stack", "FULL STACK (opt-in, ~16GB of weights) - cloud lanes + local-orch/local-sub (one Inkling server), one endpoint"))
+options.append(("local-orch", "Local GPU Inkling 2 Mini 4-bit only (local-orch lane, APC + DSpark speculative draft)"))
 
 for _, m_id, m_desc in chat_models:
     options.append((f"gemini/{m_id}", f"[Cloud] {m_desc} (gemini/{m_id})"))
@@ -1037,8 +994,7 @@ PYEOF
 )
 
   if [[ "$chosen_model" == "stack" || "$chosen_model" == "local" \
-     || "$chosen_model" == "local-orch" || "$chosen_model" == "local-sub" \
-     || "$chosen_model" == "local-schematron" ]]; then
+     || "$chosen_model" == "local-orch" || "$chosen_model" == "local-sub" ]]; then
     LAUNCH_MODE="$chosen_model"
   elif [[ "$chosen_model" == "route" ]]; then
     LAUNCH_MODE="route"
@@ -1264,13 +1220,13 @@ _ferry_stop_litellm() {
   sleep 1
 }
 
-# _ferry_launch_mlx <label> <model> <draft|""> <port> <log> <kv_bits> <max_kv> <max_seqs> <apc_blocks>
+# _ferry_launch_mlx <label> <model> <draft|""> <port> <log> <kv_bits> <max_kv> <max_seqs> <apc_blocks> [draft_block]
 # Launch ONE mlx_vlm.server lane in the background under the KV/memory governor.
 # Every governor flag is conditional, so passing "" for one drops it from the
 # launch line rather than sending an empty value.
 _ferry_launch_mlx() {
   local label="$1" model="$2" draft="$3" port="$4" log="$5"
-  local kv_bits="$6" max_kv="$7" max_seqs="$8" apc_blocks="$9"
+  local kv_bits="$6" max_kv="$7" max_seqs="$8" apc_blocks="$9" draft_block="${10:-}"
 
   # APC is env-driven, not a flag. Exporting immediately before each nohup means
   # each lane inherits ITS OWN pool size (the child snapshots the env at fork).
@@ -1286,12 +1242,15 @@ _ferry_launch_mlx() {
     --port "$port"
   )
   [[ -n "$draft" ]]    && mlargs+=(--draft-model "$draft")
+  # The drafter's own config carries a block size, but the measured best for
+  # the local lane differs from it, so it is passed explicitly. Only with a draft.
+  [[ -n "$draft" && -n "$draft_block" ]] && mlargs+=(--draft-block-size "$draft_block")
   [[ -n "$kv_bits" ]]  && mlargs+=(--kv-bits "$kv_bits")
   [[ -n "$max_kv" ]]   && mlargs+=(--max-kv-size "$max_kv")
   [[ -n "$max_seqs" ]] && mlargs+=(--max-num-seqs "$max_seqs")
 
   echo ">>> [$label] $model"
-  echo "        port   :$port   draft=${draft:-none}"
+  echo "        port   :$port   draft=${draft:-none}${draft:+ block=${draft_block:-model default}}"
   echo "        KV gov kv-bits=${kv_bits:-off} max-kv=${max_kv:-off} seqs=${max_seqs:-off} apc-blocks=${apc_blocks:-off}"
   echo "        log    $log"
   _ferry_reset_log "$log"
@@ -1480,26 +1439,27 @@ cmd_up() {
           shift
           ;;
         -s|--sub|--local-sub)
-          # The local SUBAGENT lane alone on the target port.
+          # The local SUBAGENT lane alone on the target port. Same server as
+          # --local-orch since v1.55.0 (one local model), kept so the flag works.
           LAUNCH_MODE="local-sub"
           skip_catalog=1
           shift
           ;;
         --local-schematron)
-          # The local EXTRACTION lane alone on the target port: raw mlx_vlm,
-          # no litellm in front. Distinct from `--schematron`, which serves the
-          # litellm DOOR (and now launches this lane behind it).
-          LAUNCH_MODE="local-schematron"
-          skip_catalog=1
-          shift
+          # Retired in v1.55.0: Inkling 2 Mini is the host's only local model,
+          # and the `schematron` lane runs off-box. Say so instead of "Unknown
+          # option", so an old muscle-memory command explains itself.
+          echo "Error: --local-schematron was retired in v1.55.0 (Inkling 2 Mini is the only local model)."
+          echo "       The \`schematron\` lane now runs off-box (OpenRouter schematron-v2-turbo):"
+          echo "         ferry up                # the stack serves it on :$PORT"
+          echo "         ferry up --schematron   # its own door on :$SCHEMATRON_PORT"
+          exit 1
           ;;
         -o|--orch)
-          # `--orch` predates the lane split, when the local orchestrator WAS
-          # Nemotron. The orchestrator lane is now Qwen; Nemotron is the subagent
-          # lane. Point --orch at whatever "local orchestrator" currently means
-          # and say so, so a muscle-memory invocation is not silently redefined.
-          echo ">>> Note: the local orchestrator lane is now $LOCAL_MODEL_ORCH."
-          echo "    Nemotron moved to the subagent lane - use 'ferry up --local-sub' for it."
+          # `--orch` predates the lane split. There is one local model now, so it
+          # means the same as --local-orch; say which model, so a muscle-memory
+          # invocation is not silently redefined.
+          echo ">>> Note: the local lane serves $LOCAL_MODEL_ORCH (local-orch and local-sub share it)."
           LAUNCH_MODE="local-orch"
           skip_catalog=1
           shift
@@ -1581,11 +1541,9 @@ cmd_up() {
   # Local GPU serving is Apple MLX — macOS / Apple Silicon only. In STACK mode a
   # non-Mac degrades to the cloud lanes rather than failing outright, because the
   # cloud half of the stack is perfectly servable on Linux.
-  # v1.36.0 adds "schematron" to this guard: that door's backend is now a local
-  # MLX lane, not a cloud model, so it needs the same Apple-Silicon prerequisite
-  # as the other GPU modes. It does NOT get the stack's degrade-to-cloud path —
-  # a door whose one lane is local has nothing left to serve without the GPU.
-  if [[ "$LAUNCH_MODE" == "stack" || "$LAUNCH_MODE" == local-* || "$LAUNCH_MODE" == "schematron" ]]; then
+  # The schematron door is NOT in this guard: its one lane runs off-box since
+  # v1.55.0, so it needs no GPU and serves on Linux too.
+  if [[ "$LAUNCH_MODE" == "stack" || "$LAUNCH_MODE" == local-* ]]; then
     if (( ! IS_MAC )); then
       if [[ "$LAUNCH_MODE" == "stack" ]]; then
         echo ">>> Local GPU lanes need Apple MLX (macOS / Apple Silicon only)."
@@ -1606,16 +1564,15 @@ cmd_up() {
   fi
 
   if [[ "$LAUNCH_MODE" == "stack" ]]; then
-    # ── THE STACK: one door, eight lanes ────────────────────────────────────
+    # ── THE STACK: one door, eight lanes, one MLX server ──────────────────────
     #   litellm on $target_port  ->  heavy        (cloud: GPT-6 Astra, ChatGPT subscription, Sol fallback)
     #                            ->  medium       (cloud: GPT-5.6 Terra, ChatGPT subscription, OpenRouter Terra fallback)
     #                            ->  flash        (cloud: GPT-5.6 Luna via OpenRouter, Gemini/Terra fallbacks)
     #                            ->  super-flash  (cloud: Gemini Flash Latest via OpenRouter, Gemini-only; no model fallback)
-    #                            ->  schematron   (MLX on :$LOCAL_SCHEMATRON_PORT, HTML→JSON extraction; no fallback)
-    #                            ->  schematron-cloud (cloud: OpenRouter schematron-v2-turbo; a SEPARATE lane, never a fallback)
-    #                            ->  local-orch   (MLX on :$LOCAL_ORCH_PORT)
-    #                            ->  local-sub    (MLX on :$LOCAL_SUB_PORT)
-    # The three MLX ports are INTERNAL plumbing — clients only ever talk to
+    #                            ->  schematron   (cloud: OpenRouter schematron-v2-turbo, HTML→JSON extraction; no fallback)
+    #                            ->  schematron-cloud (cloud: the same model under its v1.36.0 name; never a fallback)
+    #                            ->  local-orch + local-sub (ONE MLX on :$LOCAL_ORCH_PORT)
+    # The MLX port is INTERNAL plumbing: clients only ever talk to
     # $target_port, and the lane names there are the contract they bind to.
     if ! command -v litellm >/dev/null 2>&1; then
       echo "Error: 'litellm' is missing. Run: ferry install"
@@ -1631,28 +1588,20 @@ cmd_up() {
     echo "   medium       cloud   GPT-5.6 Terra (ChatGPT subscription), OpenRouter Terra fallback"
     echo "   flash        cloud   GPT-5.6 Luna (OpenRouter), Gemini/Terra fallbacks"
     echo "   super-flash  cloud   Gemini Flash Latest (OpenRouter), Gemini-only; no model fallback"
-    echo "   schematron   GPU     $LOCAL_MODEL_SCHEMATRON (HTML→JSON); no fallback"
-    echo "   schematron-cloud  cloud  OpenRouter schematron-v2-turbo — BY NAME ONLY, never a fallback"
-    echo "   local-orch   GPU     $LOCAL_MODEL_ORCH"
-    echo "   local-sub    GPU     $LOCAL_MODEL_SUB"
+    echo "   schematron   cloud   OpenRouter schematron-v2-turbo (HTML→JSON); no fallback"
+    echo "   schematron-cloud  cloud  same model, kept name; never a fallback"
+    echo "   local-orch   GPU     $LOCAL_MODEL_ORCH (+ DSpark draft)"
+    echo "   local-sub    GPU     same server as local-orch"
     echo "================================================================="
 
     _ferry_free_port "$LOCAL_ORCH_PORT"
-    _ferry_free_port "$LOCAL_SUB_PORT"
-    _ferry_free_port "$LOCAL_SCHEMATRON_PORT"
 
-    # All three MLX lanes start first and load CONCURRENTLY: the loads are
-    # dominated by streaming ~42GB out of the HF cache, so overlapping them is
-    # markedly faster than serialising, and none blocks another's warm-up.
+    # The one MLX server starts first: its load is dominated by streaming ~16GB
+    # out of the HF cache, and the front door below comes up while it loads.
     _ferry_launch_mlx "local-orch" "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_LOG" \
-      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS"
-    _ferry_launch_mlx "local-sub" "$LOCAL_MODEL_SUB" "$LOCAL_DRAFT_SUB" \
-      "$LOCAL_SUB_PORT" "$LOCAL_SUB_LOG" \
-      "$LOCAL_SUB_KV_BITS" "$LOCAL_SUB_MAX_KV" "$LOCAL_SUB_MAX_SEQS" "$LOCAL_SUB_APC_BLOCKS"
-    _ferry_launch_mlx "local-schematron" "$LOCAL_MODEL_SCHEMATRON" "$LOCAL_DRAFT_SCHEMATRON" \
-      "$LOCAL_SCHEMATRON_PORT" "$LOCAL_SCHEMATRON_LOG" \
-      "$LOCAL_SCHEMATRON_KV_BITS" "$LOCAL_SCHEMATRON_MAX_KV" "$LOCAL_SCHEMATRON_MAX_SEQS" "$LOCAL_SCHEMATRON_APC_BLOCKS"
+      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
+      "$LOCAL_DRAFT_BLOCK_ORCH"
 
     # litellm does NOT probe its backends at boot, so the front door can come up
     # in parallel with the GPU lanes. A call that arrives before a lane is warm
@@ -1673,7 +1622,7 @@ cmd_up() {
         --host 0.0.0.0 >> "$cloud_log" 2>&1 & disown
     fi
 
-    echo ">>> Waiting for lanes (MLX loads ~33GB of weights — that is the slow part)..."
+    echo ">>> Waiting for lanes (MLX loads ~16GB of weights; that is the slow part)..."
     # Front door: pure readiness, so probe the public liveliness route (it stays
     # public under master_key) and let readiness mode accept a 401 as "up" for
     # any litellm that gates it anyway. The MLX lanes keep their /v1/models
@@ -1681,8 +1630,6 @@ cmd_up() {
     # weights-resident signal the liveliness route cannot give.
     _ferry_wait_http "http://127.0.0.1:$target_port/health/liveliness" "front"      120 readiness || true
     _ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/v1/models"   "local-orch" 900 || true
-    _ferry_wait_http "http://127.0.0.1:$LOCAL_SUB_PORT/v1/models"    "local-sub"  900 || true
-    _ferry_wait_http "http://127.0.0.1:$LOCAL_SCHEMATRON_PORT/v1/models" "local-schematron" 900 || true
 
     echo "================================================================="
     echo ">>> Stack up. Lanes served on http://$MDNS_NAME:$target_port/v1 :"
@@ -1698,37 +1645,17 @@ cmd_up() {
     echo "    Stop everything:  ferry down"
     echo "================================================================="
 
-  elif [[ "$LAUNCH_MODE" == "local-orch" || "$LAUNCH_MODE" == "local" ]]; then
+  elif [[ "$LAUNCH_MODE" == "local-orch" || "$LAUNCH_MODE" == "local" || "$LAUNCH_MODE" == "local-sub" ]]; then
     # ONE lane on the target port: the local orchestrator model, no litellm in
     # front. Clients address it by its HuggingFace id, not by a lane name.
-    echo ">>> Launching the local-orch lane alone (no route proxy)."
+    # local-sub is the same model since v1.55.0, so --local-sub lands here too.
+    echo ">>> Launching the local lane alone (no route proxy)."
+    echo "    (subagent fan-out: raise LOCAL_ORCH_MAX_SEQS to admit more concurrent agents)"
     _ferry_launch_mlx "local-orch" "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$target_port" "$LOCAL_LOG" \
-      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS"
+      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
+      "$LOCAL_DRAFT_BLOCK_ORCH"
     _ferry_wait_http "http://127.0.0.1:$target_port/v1/models" "local-orch" 900 || true
-
-  elif [[ "$LAUNCH_MODE" == "local-sub" ]]; then
-    # ONE lane on the target port: the local subagent model (nemotron_h hybrid
-    # MoE). Raise LOCAL_SUB_MAX_SEQS to admit more concurrent agents.
-    echo ">>> Launching the local-sub lane alone (no route proxy)."
-    echo "    (subagent fan-out: raise LOCAL_SUB_MAX_SEQS to admit more concurrent agents)"
-    _ferry_launch_mlx "local-sub" "$LOCAL_MODEL_SUB" "$LOCAL_DRAFT_SUB" \
-      "$target_port" "$LOCAL_LOG" \
-      "$LOCAL_SUB_KV_BITS" "$LOCAL_SUB_MAX_KV" "$LOCAL_SUB_MAX_SEQS" "$LOCAL_SUB_APC_BLOCKS"
-    _ferry_wait_http "http://127.0.0.1:$target_port/v1/models" "local-sub" 900 || true
-
-  elif [[ "$LAUNCH_MODE" == "local-schematron" ]]; then
-    # ONE lane on the target port: the local HTML→JSON extraction model, raw,
-    # with no litellm in front. Clients address it by its HuggingFace id
-    # ($LOCAL_MODEL_SCHEMATRON), not by the `schematron` lane name — that name
-    # only exists on a litellm door (`ferry up` or `ferry up --schematron`).
-    echo ">>> Launching the local-schematron lane alone (no route proxy)."
-    echo "    (the JSON schema goes INSIDE the user message — see the Schematron"
-    echo "     prompt contract in lib/ferry-core.zsh; ferry never rewrites prompts)"
-    _ferry_launch_mlx "local-schematron" "$LOCAL_MODEL_SCHEMATRON" "$LOCAL_DRAFT_SCHEMATRON" \
-      "$target_port" "$LOCAL_LOG" \
-      "$LOCAL_SCHEMATRON_KV_BITS" "$LOCAL_SCHEMATRON_MAX_KV" "$LOCAL_SCHEMATRON_MAX_SEQS" "$LOCAL_SCHEMATRON_APC_BLOCKS"
-    _ferry_wait_http "http://127.0.0.1:$target_port/v1/models" "local-schematron" 900 || true
 
   elif [[ "$LAUNCH_MODE" == "cloud" ]]; then
     # Start cloud API proxy
@@ -1776,7 +1703,7 @@ cmd_up() {
     echo "    Config: $FERRY_ROUTE_CONFIG"
     echo "    Port:   $target_port"
     if (( local_off_banner )); then
-      echo "    Local GPU lanes are OFF (local-orch, local-sub, local-schematron)."
+      echo "    Local GPU lanes are OFF (local-orch, local-sub)."
       echo "    Opt in with:  ferry up --with-local    (or set FERRY_LOCAL=1)"
     fi
 
@@ -1896,22 +1823,9 @@ SCHEMFILTER_EOF
     echo "    Config: $schematron_config"
     echo "    Port:   $target_port"
 
-    # v1.36.0: the `schematron` deployment is now a LOCAL MLX backend, so this
-    # door has a backend to start — it used to front a cloud model and launch
-    # nothing. REUSE, DO NOT REAP: the main stack launches the very same lane on
-    # :$LOCAL_SCHEMATRON_PORT, so if that port already answers /v1/models this
-    # door simply fronts the warm process. Killing it would take extraction out
-    # from under a running stack. Only a cold port gets a fresh launch.
-    local schem_lane_warm=0
-    if [[ "$(curl -sS -m 3 -o /dev/null -w '%{http_code}' \
-             "http://127.0.0.1:$LOCAL_SCHEMATRON_PORT/v1/models" 2>/dev/null || true)" == "200" ]]; then
-      schem_lane_warm=1
-      echo ">>> [local-schematron] already warm on :$LOCAL_SCHEMATRON_PORT — reusing it (not reaped)."
-    else
-      _ferry_launch_mlx "local-schematron" "$LOCAL_MODEL_SCHEMATRON" "$LOCAL_DRAFT_SCHEMATRON" \
-        "$LOCAL_SCHEMATRON_PORT" "$LOCAL_SCHEMATRON_LOG" \
-        "$LOCAL_SCHEMATRON_KV_BITS" "$LOCAL_SCHEMATRON_MAX_KV" "$LOCAL_SCHEMATRON_MAX_SEQS" "$LOCAL_SCHEMATRON_APC_BLOCKS"
-    fi
+    # The `schematron` deployment is a cloud model (v1.55.0; it was a local
+    # MLX lane on :8100 in v1.36.0 to v1.54.0), so this door launches no
+    # backend: it fronts OpenRouter through the filtered config, nothing else.
 
     _ferry_reset_log "$schematron_log"
     # _ferry_launch_front is trivially reusable here: the filtered config
@@ -1928,19 +1842,12 @@ SCHEMFILTER_EOF
         --host 0.0.0.0 >> "$schematron_log" 2>&1 & disown
     fi
     _ferry_wait_http "http://127.0.0.1:$target_port/health/liveliness" "schematron" 120 readiness || true
-    _ferry_wait_http "http://127.0.0.1:$LOCAL_SCHEMATRON_PORT/v1/models" "local-schematron" 900 || true
 
     echo "================================================================="
     echo "   FERRY SCHEMATRON — extraction lane"
     echo "================================================================="
     echo "   Endpoint:  http://$MDNS_NAME:$target_port/v1"
     echo "   Model:     schematron  (upstream: $upstream)"
-    if (( schem_lane_warm )); then
-      echo "   Backend:   MLX on :$LOCAL_SCHEMATRON_PORT (was ALREADY warm — reused, not restarted)"
-    else
-      echo "   Backend:   MLX on :$LOCAL_SCHEMATRON_PORT (launched by this door)"
-      echo "   Log (MLX): $LOCAL_SCHEMATRON_LOG"
-    fi
     echo "   Main door :$PORT is untouched — this door is independent of it."
     echo "-----------------------------------------------------------------"
     echo "   The JSON schema goes INSIDE the user message (Schematron's prompt"
@@ -1990,42 +1897,13 @@ cmd_down() {
     _ferry_stop_litellm "$stop_port"
     _ferry_free_port "$stop_port"
 
-    # v1.36.0: the schematron door now has a LOCAL MLX backend behind it, and a
-    # door taken down without its backend leaves ~8.5GB of weights resident
-    # forever. So stopping THAT door also stops the lane — but ONLY when the
-    # main stack is down.
-    #
-    # The rule, and why it is conditional: `ferry up` (stack) wires its own
-    # `schematron` deployment at the SAME :$LOCAL_SCHEMATRON_PORT. If :$PORT is
-    # listening, the stack is serving extraction through that very process, and
-    # reaping it here would silently break a lane the operator never asked to
-    # touch. The companion door is the borrower in that case, never the owner.
-    #
-    # SCOPE: this keys on the CONVENTIONAL door port ($SCHEMATRON_PORT, itself
-    # FERRY_SCHEMATRON_PORT-overridable), not on "any door serving the filtered
-    # config". A door started ad hoc on some other port with `-p` is not
-    # recognised as the lane's owner, so its `down --port` leaves the backend
-    # resident — stop that one with `ferry down` or by freeing :8100 directly.
-    # Deliberate: guessing ownership from a port the operator chose per-run is
-    # how you end up reaping a lane that something else is using.
-    if [[ "$stop_port" == "$SCHEMATRON_PORT" ]]; then
-      if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-        echo ">>> Leaving the local-schematron lane on :$LOCAL_SCHEMATRON_PORT up:"
-        echo "    the main stack on :$PORT is running and serves the schematron lane through it."
-      elif lsof -nP -iTCP:"$LOCAL_SCHEMATRON_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-        echo ">>> Also stopping the local-schematron MLX lane on :$LOCAL_SCHEMATRON_PORT"
-        echo "    (no main stack on :$PORT, so nothing else is using it)."
-        _ferry_free_port "$LOCAL_SCHEMATRON_PORT"
-      fi
-    fi
-
     echo ">>> Success: :$stop_port cleared."
     return 0
   fi
 
   echo ">>> Stopping all LLM-Ferry servers, cloud proxies, and share servers..."
 
-  # Terminate local model servers. One pkill covers BOTH stack lanes (they are the
+  # Terminate local model servers. One pkill covers every stack MLX server (the
   # same binary on different ports) as well as any single-lane server.
   pkill -f mlx_vlm.server || true
 
@@ -2033,7 +1911,10 @@ cmd_down() {
   # than mlx_vlm.server ended up holding one (a wedged uvicorn child, a stale
   # process from a killed run). Without this a later `ferry up` finds the port
   # taken and the lane silently never binds.
-  for _p in "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" "$LOCAL_SCHEMATRON_PORT"; do
+  # 8093 and 8100 are the RETIRED local-sub and local-schematron ports
+  # (v1.55.0): still freed here so a host upgraded while a v1.54.0 stack was
+  # running does not strand those servers' weights in memory.
+  for _p in "$LOCAL_ORCH_PORT" 8093 8100; do
     if lsof -nP -iTCP:"$_p" -sTCP:LISTEN >/dev/null 2>&1; then
       lsof -ti tcp:"$_p" | xargs kill -9 2>/dev/null || true
     fi
@@ -2073,10 +1954,10 @@ cmd_down() {
 }
 
 # cmd_reload — restart ONLY the litellm front door, leaving the GPU lanes
-# (mlx_vlm.server on :$LOCAL_ORCH_PORT/: $LOCAL_SUB_PORT) warm. Route-config edits
+# (mlx_vlm.server on :$LOCAL_ORCH_PORT) warm. Route-config edits
 # (a new fallback hop, a retuned chain, a new key) only need the proxy to re-read
 # ~/.config/ferry/litellm.yaml; a full `ferry down && ferry up` would also reload
-# ~33GB of MLX weights for no reason. This is the fast path for config changes.
+# ~16GB of MLX weights for no reason. This is the fast path for config changes.
 cmd_reload() {
   if (( CLIENT_MODE )); then
     echo "Error: Command 'ferry reload' is only available on the LLM-Ferry Host Mac."
@@ -2208,16 +2089,14 @@ cmd_status() {
   fi
   echo "================================================================="
 
-  # Check active ports. $PORT is the client-facing door; the three lane ports are
+  # Check active ports. $PORT is the client-facing door; the MLX lane ports are
   # INTERNAL backends (only populated in stack mode) and are labelled as such so
   # an OFFLINE lane port is not mistaken for the endpoint being down.
   local _label
-  for p in "$PORT" "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" "$LOCAL_SCHEMATRON_PORT" "$SHARE_PORT"; do
+  for p in "$PORT" "$LOCAL_ORCH_PORT" "$SHARE_PORT"; do
     case "$p" in
       "$PORT")            _label="endpoint" ;;
-      "$LOCAL_ORCH_PORT") _label="local-orch lane (internal)" ;;
-      "$LOCAL_SUB_PORT")  _label="local-sub lane (internal)" ;;
-      "$LOCAL_SCHEMATRON_PORT") _label="local-schematron lane (internal)" ;;
+      "$LOCAL_ORCH_PORT") _label="local-orch + local-sub lane (internal)" ;;
       "$SHARE_PORT")      _label="client share" ;;
       *)                  _label="" ;;
     esac
@@ -2237,12 +2116,12 @@ cmd_status() {
 
       # phys_footprint is the number that matters for an MLX lane — RSS is blind
       # to wired GPU memory, so `ps` cheerfully under-reports a 50GB model server.
-      if [[ "$p" == "$LOCAL_ORCH_PORT" || "$p" == "$LOCAL_SUB_PORT" || "$p" == "$LOCAL_SCHEMATRON_PORT" ]] && command -v footprint >/dev/null 2>&1; then
+      if [[ "$p" == "$LOCAL_ORCH_PORT" ]] && command -v footprint >/dev/null 2>&1; then
         local fp=$(footprint "$pid" 2>/dev/null | grep -iE "phys_footprint" | head -1 | tr -s ' ')
         [[ -n "$fp" ]] && echo "    Memory: $fp"
       fi
 
-      if [[ "$p" == "$LOCAL_ORCH_PORT" || "$p" == "$LOCAL_SUB_PORT" || "$p" == "$LOCAL_SCHEMATRON_PORT" ]]; then
+      if [[ "$p" == "$LOCAL_ORCH_PORT" ]]; then
         # An MLX lane's /v1/models lists the whole HuggingFace CACHE, not what is
         # loaded — printing it would advertise eight models this lane cannot serve
         # without a reload. The launch line is the truth, so read --model from argv.
@@ -3037,8 +2916,10 @@ cmd_relay() {
   # Ports ferry itself owns are refused as publish targets, so an exposure can
   # never quietly shadow the inference endpoint or the share server. Built from
   # the same constants those services use — 8091 is the dashboard, which is a
-  # literal there too.
-  local reserved="$PORT,8091,$SHARE_PORT,$HF_PORT,$PROXY_PORT,$LOCAL_ORCH_PORT,$LOCAL_SUB_PORT,$LOCAL_SCHEMATRON_PORT,$SCHEMATRON_PORT,$relay_port,$VNC_PORT"
+  # literal there too; 8093 and 8100 are the retired local-sub and
+  # local-schematron ports, kept reserved so a pre-v1.55.0 server still
+  # holding one is never shadowed.
+  local reserved="$PORT,8091,$SHARE_PORT,$HF_PORT,$PROXY_PORT,$LOCAL_ORCH_PORT,8093,8100,$SCHEMATRON_PORT,$relay_port,$VNC_PORT"
 
   if (( ! foreground )); then
     local _holder _rc

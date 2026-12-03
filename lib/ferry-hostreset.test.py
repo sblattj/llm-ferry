@@ -386,11 +386,12 @@ class VerifierCase(unittest.TestCase):
 
     def verify(self, port, opencode_config=_UNSET, master_key=_UNSET, secrets=None,
                local_wanted="1"):
-        # 5th argv: the secrets.env path, which the verifier reads (never
-        # sources) to find LITELLM_MASTER_KEY when the shell has none.
+        # 4th argv: the secrets.env path, which the verifier reads (never
+        # sources) to find LITELLM_MASTER_KEY when the shell has none. (v1.55.0
+        # dropped the separate local-sub port: one backend on 9992 fronts both.)
         if secrets is None:
             secrets = os.path.join(self.home, ".config", "ferry", "secrets.env")
-        return run_python(self.src, [port, self.cfg, 9992, 9993, secrets, local_wanted],
+        return run_python(self.src, [port, self.cfg, 9992, secrets, local_wanted],
                           home=self.home, opencode_config=opencode_config,
                           master_key=master_key)
 
@@ -630,7 +631,7 @@ class ScriptShapeCase(unittest.TestCase):
         self.assertIn('Authorization", f"Bearer', verifier)
         self.assertIn("secrets_path", verifier)
         # ...and the shell side must hand the secrets path to the verifier.
-        self.assertIn('"$LOCAL_SUB_PORT" "$SECRETS" "$LOCAL_WANTED" <<\'PYEOF\'', self.text)
+        self.assertIn('"$LOCAL_ORCH_PORT" "$SECRETS" "$LOCAL_WANTED" <<\'PYEOF\'', self.text)
 
     def test_frees_the_share_port_before_restarting_it(self):
         # `ferry share` scans UPWARD for a free port, so starting a second server
@@ -760,7 +761,7 @@ class ScriptShapeCase(unittest.TestCase):
 
     def test_default_leaves_the_gpu_lanes_alone(self):
         # The default path must not reach `ferry down` / a bare `ferry up`, both
-        # of which reload ~33GB of weights.
+        # of which reload ~16GB of weights.
         self.assertIn('"$FERRY_BIN" up --route', self.text)
         down_line = self.text.index('"$FERRY_BIN" down')
         full_branch = self.text.index("if (( FULL )); then")
@@ -815,8 +816,7 @@ class ScriptShapeCase(unittest.TestCase):
             else:
                 port = 9  # discard port, never listening here
             script = (f"SECRETS={secrets!r}\n"
-                      f"LOCAL_ORCH_PORT={port}\nLOCAL_SUB_PORT={port}\n"
-                      f"LOCAL_SCHEMATRON_PORT={port}\n"
+                      f"LOCAL_ORCH_PORT={port}\n"
                       + script_function(name) + f"\n{name} && echo YES || echo NO\n")
             env = dict(os.environ)
             env.pop("FERRY_LOCAL", None)

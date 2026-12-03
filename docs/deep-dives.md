@@ -189,7 +189,7 @@ The host's counterpart to `client-reset.sh`, and deliberately not its mirror —
 
 ```bash
 ferry update --host         # update this existing host: rebuild, re-link, bounce proxy
-ferry update --host --full  # same, plus reload ~33GB of GPU weights (slow, optional)
+ferry update --host --full  # same, plus reload ~16GB of GPU weights (slow, optional)
 ```
 
 Update the host first, then catch each existing client up from that host:
@@ -205,11 +205,11 @@ The lower-level and recovery forms remain available when needed:
 ```bash
 ./host-reset.sh --no-pull   # host recovery/offline form; skips the git fast-forward
 ./host-reset.sh              # lower-level host reset (fast-forward, rebuild, re-link, bounce)
-./host-reset.sh --full      # lower-level reset plus the slow ~33GB GPU reload
+./host-reset.sh --full      # lower-level reset plus the slow ~16GB GPU reload
 curl -fsSL http://your-mac.local:8095/client-reset.sh | zsh  # lower-level client reset
 ```
 
-The local GPU lanes are **opt-in** (`FERRY_LOCAL=1` or `ferry up --with-local`); `--full` relaunches them only if you opted in or they were running when the reset began, otherwise it is a clean cloud-only restart. By default the MLX lanes are **left running** — `ferry up --route` re-reads the same `litellm.yaml` the stack uses, and litellm reaches the GPU lanes over HTTP on loopback, so a lane does not care that its front door restarted. Only `--full` reloads ~33GB of weights.
+The local GPU lanes are **opt-in** (`FERRY_LOCAL=1` or `ferry up --with-local`); `--full` relaunches them only if you opted in or they were running when the reset began, otherwise it is a clean cloud-only restart. By default the MLX lanes are **left running**: `ferry up --route` re-reads the same `litellm.yaml` the stack uses, and litellm reaches the GPU lanes over HTTP on loopback, so a lane does not care that its front door restarted. Only `--full` reloads ~16GB of weights.
 
 **The route config is validated before anything live is touched.** litellm does not check its config beyond parsing it, so a duplicate key, a dangling `model_group_alias`, a fallback naming a lane that does not exist, or an unset `os.environ/…` reference all start cleanly and then fail at request time, on one lane, looking exactly like a provider outage. `host-reset.sh` checks all four while the old proxy is still serving and aborts without restarting anything, so a bad edit costs a failed reset rather than an endpoint.
 
@@ -664,17 +664,16 @@ bind. The relay state keeps `bind` (the first address, for older readers) and
 
 ## Local model known issues
 
-Both lanes run at these settings, so the stack keeps ~33GB of weights resident and two simultaneously-busy deep-context lanes can approach the ~90-100GB wired ceiling. If that bites, shrink the subagent lane first — `LOCAL_SUB_MAX_KV=65536` — since fan-out work rarely needs 128k of context.
+Since v1.55.0 `local-orch` and `local-sub` share one Inkling-2-Mini server, so the local stack keeps ~16GB of weights resident (peak ~22GB for the Inkling server at ~56 tok/s decode with draft block size 5). The older measurements below were taken on the previous Qwen and Nemotron lanes.
 
-**Known issue on the `local-orch` (Qwen) lane (measured 2026-08-25):** deep-context **streaming** requests can die mid-prefill. The mlx-vlm server raises `RuntimeError: There is no Stream(gpu, 1) in current thread` (observed ~40s into a ~44k-token prefill), litellm surfaces it as `MidStreamFallbackError` / `APIConnectionError: An error occurred during streaming`, and the client sees a dropped stream. The server **self-recovers** — subsequent requests succeed, and non-streaming requests were unaffected — so just retry the turn. No cloud fallback is wired for this by design (a dead GPU lane must error, not silently bill a cloud lane).
+**Known issue on the former `local-orch` (Qwen) lane (measured 2026-08-25):** deep-context **streaming** requests can die mid-prefill. The mlx-vlm server raises `RuntimeError: There is no Stream(gpu, 1) in current thread` (observed ~40s into a ~44k-token prefill), litellm surfaces it as `MidStreamFallbackError` / `APIConnectionError: An error occurred during streaming`, and the client sees a dropped stream. The server **self-recovers**: subsequent requests succeed, and non-streaming requests were unaffected, so just retry the turn. No cloud fallback is wired for this by design (a dead GPU lane must error, not silently bill a cloud lane).
 
-**MTP draft + quantized KV crashes the qwen3_5 verify path (diagnosed 2026-08-25):** with `--kv-bits` *and* an MTP draft model, the draft-verify branch of mlx-vlm's qwen3_5 attention crashed on **every cache-hit request** (turn 2+ of any conversation): any quantized cache (`BatchQuantizedKVCache`, regardless of 4/8 bits) returns keys as a tuple of `(packed, scales, biases)` arrays, and `prefix_len = keys.shape[-2]` raised `AttributeError` → 500 `APIConnectionError`. Deterministic repro: the same request twice → 200 then 500. **The shipped `local-orch` config is MTP draft + UNquantized KV capped at 64k** (16GB KV budget): stable (3/3 cache-hit requests 200) and ~53% faster decode (37.8 vs 24.8 tok/s). `local-sub` (no drafter, 4-bit KV) is unaffected.
+**Draft + quantized KV crashes the verify path (diagnosed 2026-08-25 on the qwen3_5 MTP draft; the same applies to the Inkling DSpark draft, so its KV quantization is off by default):** with `--kv-bits` *and* an MTP draft model, the draft-verify branch of mlx-vlm's qwen3_5 attention crashed on **every cache-hit request** (turn 2+ of any conversation): any quantized cache (`BatchQuantizedKVCache`, regardless of 4/8 bits) returns keys as a tuple of `(packed, scales, biases)` arrays, and `prefix_len = keys.shape[-2]` raised `AttributeError` → 500 `APIConnectionError`. Deterministic repro: the same request twice → 200 then 500. **The shipped `local-orch` config is MTP draft + UNquantized KV capped at 64k** (16GB KV budget): stable (3/3 cache-hit requests 200) and ~53% faster decode (37.8 vs 24.8 tok/s). `local-sub` (no drafter, 4-bit KV) is unaffected.
 
 **Compacting big sessions on `opencode-local` produces empty summaries (measured 2026-08-25):** a `/compact` sends the whole transcript (~43k-72k tokens) to the driving lane; on `local-orch` (Qwen 3.8 nvfp4) both observed compacts completed a full prefill and then generated **3 tokens** and stopped — an effectively empty summary. Compacting large sessions via `opencode-cloud` (or at least the first compact of a huge session) is the workaround.
 
-**Known issues on the `local-sub` (Nemotron) lane (measured 2026-08-25):**
+**`local-sub` shares the Inkling server (v1.55.0).** `local-sub` no longer has its own model: it fronts the same Inkling-2-Mini `mlx_vlm.server` on :8092 as `local-orch`, so the draft-verify and KV notes above apply to both. The old `nemotron_h` batching patch is gone.
 
-- **`nemotron_h` continuous-batching crash (mlx-vlm) — patched automatically.** The batching engine passes both `input_ids` and `inputs_embeds`; the `nemotron_h` `LanguageModel.__call__` forwards both to a backbone that requires exactly one → `ValueError: Provide exactly one of inputs or inputs_embeds` on **every** request. `ferry install --with-local` and `host-bootstrap.sh --with-local` (the local models are opt-in) apply the two-line fix to `.../site-packages/mlx_vlm/models/nemotron_h/language.py` after installing mlx-vlm. The patch is idempotent and no-ops once upstream fixes the call site — but note that **any manual `uv tool install mlx-vlm --force` wipes it**, so re-run `ferry install` after upgrading mlx-vlm yourself.
 - **Flaky `task`-tool calls.** Nemotron frequently emits malformed task calls (hallucinated `task_id`, missing `description`) that opencode rejects *before the tool runs* — the model then silently retries the identical broken call (measured: 444 consecutive errors; also 22 identical 38-token retries). Fix shipped: `client-bootstrap.sh` installs a `/fan-out` command and a `spawning-subagents` skill into `~/.config/opencode/` (in the default scope; a `--profiles-only` / `--no-opencode` client opts in with `--with-guardrails`). The recipe must sit in the **user message** (`/fan-out` does this); placing it in system instructions made failures worse. With it: 3/3 valid parallel task calls, zero schema errors. This matters less now that Nemotron is the *subagent* lane rather than the driver — but it still applies to whatever small local model is driving.
 - **Residual model limits.** Bare tool calls (read/write/bash) are reliable; single delegation works. Complex multi-brief orchestration exceeds the 30B model — it duplicates briefs or stops to ask clarifying questions instead of integrating. This is exactly why it sits on `local-sub` and `local-orch` (Qwen) drives.
 - **Headless-run doom signature.** Watch the *server* log (opencode's `--format json` stream lags and misses in-flight loops): 3+ consecutive requests with identical generated-token counts and `finish_reason=tool_calls` = kill it.
@@ -685,15 +684,15 @@ Both lanes run at these settings, so the stack keeps ~33GB of weights resident a
 |---|---|---|
 | **8090** | The endpoint — every lane, for every client | `ferry up` (cloud lanes; `--with-local` adds the GPU lanes) |
 | **8091** | Live route-proxy dashboard (localhost only) | `ferry dash` |
-| **8092** | `local-orch` MLX backend (**internal** — clients use 8090) | `ferry up --with-local` |
-| **8093** | `local-sub` MLX backend (**internal** — clients use 8090) | `ferry up --with-local` |
-| **8094** | Dedicated `schematron` extraction door — ONLY that lane, served beside the main endpoint | `ferry up --schematron` |
+| **8092** | `local-orch` / `local-sub` shared Inkling MLX backend (**internal**; clients use 8090) | `ferry up --with-local` |
+| ~~8093~~ | Retired in v1.55.0: `local-sub` now shares the `local-orch` server on 8092 | (none) |
+| **8094** | Dedicated `schematron` extraction door: ONLY that lane, served beside the main endpoint (the lane runs off-box, so no GPU) | `ferry up --schematron` |
 | **8095** | LAN share server — client bootstrap, model/file ferry routes, client telemetry | `ferry share` |
 | **8096** | HuggingFace pass-through proxy (experimental) | `ferry serve-hf` |
 | **8097** | General HTTP(S) download forward proxy | `ferry serve-proxy` |
 | **8098** | Reverse-relay control port — a client dials this to register, then publishes one of its own local ports through the host | `ferry relay` |
 | **8099** | Browser VNC viewer + WebSocket bridge onto ports published with `ferry expose-vnc` | `ferry serve-vnc` |
-| **8100** | `local-schematron` MLX backend (**internal** — clients use 8090, or the 8094 door). 8100 and not a gap in 8090-8099 because that block is full | `ferry up --with-local`, `ferry up --schematron` |
+| ~~8100~~ | Retired in v1.55.0: the `local-schematron` MLX backend; `schematron` now runs off-box. Still reserved and freed by `ferry down` | (none) |
 | **8101** | Default public port for a client's sshd published with `ferry expose-tmux` (a relay publish target, not a listener of its own) | `ferry expose-tmux` |
 | **9099** | Default netcat port for direct `ferry send` / `ferry receive` | `ferry send` / `ferry receive` |
 | **3001 / 8429 / 9428 / 9092** | Grafana / VictoriaMetrics / VictoriaLogs / metrics exporter (localhost only) | `ferry dash --grafana` |

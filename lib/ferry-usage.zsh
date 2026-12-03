@@ -56,8 +56,8 @@ Usage:
 
 Commands:
   install            Install uv, litellm, and link globally (+ mlx-vlm on macOS)
-                        ferry install [--with-local]   # --with-local: also download the ~42 GB of
-                                                       local MLX models (or set FERRY_LOCAL=1)
+                        ferry install [--with-local]   # --with-local: also download the ~16 GB
+                                                       local MLX model (or set FERRY_LOCAL=1)
   up                 [Host] Start the cloud lanes (default) or, on opt-in, the local GPU lanes too
                         ferry up [--with-local]   # --with-local (or FERRY_LOCAL=1) adds the 3 MLX lanes
   down               [Host] Stop all running servers (local, cloud, sharing)
@@ -185,8 +185,8 @@ Encrypted transfer over an UNTRUSTED channel (no LAN required):
                        ferry pickup <blob> [--to PATH] [--pass-file FILE]
 
 Options for 'up':
-  (no flags)         The CLOUD lanes only (:$PORT). The three local GPU lanes below
-                       (local-orch, local-sub, schematron: ~42 GB of MLX weights) are
+  (no flags)         The CLOUD lanes only (:$PORT). The two local GPU lanes below
+                       (local-orch, local-sub: one ~16 GB Inkling server) are
                        OFF unless you opt in: --with-local / -a / --all / --stack, or
                        FERRY_LOCAL=1 (shell or ~/.config/ferry/secrets.env), which
                        makes a no-flag 'ferry up' the full stack. THE FULL STACK is
@@ -195,33 +195,23 @@ Options for 'up':
                        medium       cloud  GPT-5.6 Terra (ChatGPT subscription), OpenRouter Terra fallback
                        flash        cloud  GPT-5.6 Luna (OpenRouter), Gemini/Terra fallbacks
                        super-flash  cloud  Gemini Flash Latest (OpenRouter), Gemini-only; no model fallback
-                       schematron   GPU    HTML→JSON extraction, ON-MACHINE ($LOCAL_MODEL_SCHEMATRON);
+                       schematron   cloud  HTML→JSON extraction (OpenRouter schematron-v2-turbo);
                                              temperature 0, no fallback
-                       schematron-cloud  cloud  the same job off-box (OpenRouter
-                                             schematron-v2-turbo), BY NAME ONLY
+                       schematron-cloud  cloud  the same model, kept as a lane for v1.36.0 clients
                        local-orch   GPU    $LOCAL_MODEL_ORCH
-                       local-sub    GPU    $LOCAL_MODEL_SUB
-                     The GPU lanes run on internal ports
-                     $LOCAL_ORCH_PORT/$LOCAL_SUB_PORT/$LOCAL_SCHEMATRON_PORT; clients only ever
-                     address :$PORT and pick a lane by name. The cloud extractor
-                     is still reachable, as its own lane 'schematron-cloud' —
-                     nothing falls back to it from 'schematron'.
+                       local-sub    GPU    the same server as local-orch (one model, two names)
+                     The GPU lanes share one internal port, $LOCAL_ORCH_PORT;
+                     clients only ever address :$PORT and pick a lane by name.
   -a, --all, --stack, --with-local
-                     The FULL STACK: cloud lanes + the three local GPU lanes
+                     The FULL STACK: cloud lanes + the two local GPU lanes
                        (explicit opt-in; same as a no-flag 'ferry up' when FERRY_LOCAL=1)
   -l, --local, --local-orch
                      Launch ONLY the local orchestrator lane ($LOCAL_MODEL_ORCH)
                        [macOS / Apple Silicon only]
   -s, --sub, --local-sub
-                     Launch ONLY the local subagent lane ($LOCAL_MODEL_SUB)
+                     Same as --local-orch: one $LOCAL_MODEL_ORCH server backs both names
                        [macOS / Apple Silicon only]
-  --local-schematron Launch ONLY the local extraction lane ($LOCAL_MODEL_SCHEMATRON),
-                       raw on the target port with NO litellm in front — address it
-                       by its HuggingFace id, not by the 'schematron' lane name.
-                       For the lane NAME, use --schematron (a litellm door) or the
-                       full stack.  [macOS / Apple Silicon only]
-  -o, --orch         Alias of --local-orch. NOTE: the orchestrator lane is now Qwen;
-                       Nemotron moved to --local-sub.
+  -o, --orch         Alias of --local-orch.
   -c, --cloud        Proxy to default cloud model ($DEFAULT_CLOUD_MODEL)
   -m, --model <id>   Proxy directly to any specific LiteLLM cloud model string
   -r, --route        Serve only the CLOUD lanes (orch + flash) from the litellm config
@@ -230,20 +220,17 @@ Options for 'up':
                         (default :$SCHEMATRON_PORT): a filtered copy of the route
                         config with just the schematron deployment, so a scraper
                         workload runs alongside the main stack without touching :$PORT.
-                        Since v1.36.0 it also starts the lane's local MLX backend on
-                        :$LOCAL_SCHEMATRON_PORT — or REUSES it untouched if the main
-                        stack already has it warm.
+                        The lane runs off-box, so this door needs no GPU.
    -i, --interactive  Interactive lane/model selection catalog. If the Gemini list is
                         unavailable it falls back to the CLOUD lanes, never a local lane
   -p, --port <port>  Override listening port [default: $PORT]
 
 Examples:
   ferry up             # Cloud lanes only on :$PORT (no GPU weights resident); FERRY_LOCAL=1 = full stack
-  ferry up --with-local # The full stack: cloud + local-orch + local-sub + schematron on :$PORT
+  ferry up --with-local # The full stack: cloud lanes + local-orch + local-sub on :$PORT
   ferry up --route     # Cloud lanes only, explicitly (same as the no-flag default)
   ferry up --schematron # The extraction lane alone, on its own door (:$SCHEMATRON_PORT)
-  ferry up --local-sub # Just the Nemotron subagent lane, alone on :$PORT
-  ferry up --local-schematron  # Just the Schematron-8B extraction lane, alone on :$PORT
+  ferry up --local-sub # Just the local Inkling lane (same as --local-orch), alone on :$PORT
   ferry up -i          # Interactive catalog (query Gemini's live model list)
   ferry dash --open    # Open the live route-proxy dashboard in your browser
   ferry status         # Per-lane health, memory, and served lane names

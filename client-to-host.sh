@@ -23,7 +23,7 @@
 #   3. Seed ~/.config/ferry/litellm.yaml from litellm-route-example.yaml if it is
 #      not there yet (host-reset.sh requires the route config to exist).
 #   4. Provision host dependencies via 'ferry install' from the checkout, which
-#      is OS-aware (uv + litellm everywhere; on macOS also mlx-vlm; the ~42GB
+#      is OS-aware (uv + litellm everywhere; on macOS also mlx-vlm; the ~16GB
 #      local models are opt-in via --with-local / FERRY_LOCAL=1), installs the host's own shell
 #      wrappers pointed at 127.0.0.1, and symlinks ferry into this checkout.
 #   5. Archive ~/.config/ferry/client.json to client.json.pre-migrate.<UTC>. This
@@ -151,7 +151,7 @@ if [[ $DRY_RUN -eq 0 && $ASSUME_YES -eq 0 ]]; then
   echo "  - carry the client's master key (if any) into $SECRETS"
   echo "  - seed $ROUTE_CONFIG from the template if absent"
   if [[ $IS_MAC -eq 1 ]]; then
-    echo "  - run 'ferry install': install uv + litellm + mlx-vlm (the ~42GB local"
+    echo "  - run 'ferry install': install uv + litellm + mlx-vlm (the ~16GB local"
     echo "    models are OPT-IN and are NOT downloaded: 'ferry install --with-local')"
   else
     echo "  - run 'ferry install': install uv + litellm (Linux: no local GPU models)"

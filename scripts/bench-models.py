@@ -67,11 +67,11 @@ ARMS = {
     #     "kind": "openai", "url": "http://127.0.0.1:8090/v1/chat/completions",
     #     "key_env": None, "model": "super-flash-luna", "extra": {},
     # },
-    # "local-orch": {     # Qwen 3.8-27B nvfp4 on the host GPU (mlx_vlm :8092)
+    # "local-orch": {     # Inkling-2-Mini MLX 4-bit on the host GPU (mlx_vlm :8092)
     #     "kind": "openai", "url": "http://127.0.0.1:8090/v1/chat/completions",
     #     "key_env": None, "model": "local-orch", "extra": {},
     # },
-    # "local-sub": {      # Nemotron 3 Nano 30B A3B nvfp4 on the host GPU (:8093)
+    # "local-sub": {      # same Inkling-2-Mini server as local-orch (:8092)
     #     "kind": "openai", "url": "http://127.0.0.1:8090/v1/chat/completions",
     #     "key_env": None, "model": "local-sub", "extra": {},
     # },

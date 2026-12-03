@@ -26,9 +26,8 @@ DO_PULL=1
 PORT="${FERRY_PORT:-8090}"
 SHARE_PORT="${FERRY_SHARE_PORT:-8095}"
 RELAY_PORT="${FERRY_RELAY_PORT:-8098}"
+# One MLX server on 8092 fronts both local-orch and local-sub (8093 retired in v1.55.0).
 LOCAL_ORCH_PORT=8092
-LOCAL_SUB_PORT=8093
-LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"
 ROUTE_CONFIG="$HOME/.config/ferry/litellm.yaml"
 SECRETS="$HOME/.config/ferry/secrets.env"
 FERRY_BIN="$APP_DIR/ferry"
@@ -38,7 +37,7 @@ usage() {
 Usage: ./host-reset.sh [options]
 
   --full        Also bounce the local GPU lanes (ferry down && ferry up).
-                Reloads ~33GB of weights — minutes, and drops in-flight work.
+                Reloads ~16GB of weights: minutes, and drops in-flight work.
                 The local lanes are OPT-IN: they come back only if FERRY_LOCAL=1
                 (shell or ~/.config/ferry/secrets.env) or they were running
                 when the reset started. Otherwise --full is a clean cloud-only
@@ -81,10 +80,12 @@ local_opted_in() {
 }
 
 # Is any MLX lane listening right now? Same probe the verifier uses (a plain
-# TCP connect on the lane's loopback port).
+# TCP connect on the lane's loopback port). 8093 and 8100 are the retired
+# local-sub and local-schematron ports: a v1.54.0 stack still running there
+# counts, so the upgrade restarts it onto the one Inkling server.
 local_lanes_running() {
   local p
-  for p in "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" "$LOCAL_SCHEMATRON_PORT"; do
+  for p in "$LOCAL_ORCH_PORT" 8093 8100; do
     lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 && return 0
   done
   return 1
@@ -251,6 +252,105 @@ echo ""
 say ">>> Validating $ROUTE_CONFIG..."
 [[ -f "$ROUTE_CONFIG" ]] || die "no route config at $ROUTE_CONFIG. Run 'ferry up' once to seed it from the template."
 
+# v1.55.0 (#7): the Qwen3.8 (local-orch) and Nemotron (local-sub, :8093) MLX
+# lanes were retired for ONE Inkling 2 Mini server on :8092 behind both names.
+# A route config seeded before then still points the two local deployments at
+# the retired ids and port, so local-sub would fail at request time. Rewrite
+# ONLY those known retired values, line by line (comments survive), after a
+# <name>.<UTC>.ferry.bak copy. A deployment pointed at anything else is the
+# operator's own choice and is left alone. Idempotent: a second run changes nothing.
+migrate_retired_local_lanes() {
+  python3 - "$ROUTE_CONFIG" <<'MIGRATE_PY'
+import os, re, shutil, sys, time
+path = sys.argv[1]
+INKLING = "lmstudio-community/Inkling-2-Mini-MLX-4bit"
+RETIRED = ("mlx-community/Qwen3.8-27B-nvfp4",
+           "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4")
+lines = open(path).read().split("\n")
+out, lane, changed = [], None, 0
+for line in lines:
+    m = re.match(r"^\s*-\s*model_name:\s*['\"]?([\w.-]+)['\"]?\s*(#.*)?$", line)
+    if m:
+        lane = m.group(1) if m.group(1) in ("local-orch", "local-sub") else None
+    elif lane:
+        new = line
+        for old in RETIRED:
+            new = re.sub(r"(^\s*model:\s*['\"]?openai/)" + re.escape(old) + r"(?=['\"]?\s*(#.*)?$)",
+                         r"\g<1>" + INKLING, new)
+        new = re.sub(r"(^\s*api_base:\s*['\"]?http://127\.0\.0\.1:)8093(/v1['\"]?\s*(#.*)?$)",
+                     r"\g<1>8092\2", new)
+        if new != line:
+            changed += 1
+        line = new
+    out.append(line)
+
+# `schematron` ran on a local MLX backend (:8100) in v1.36.0 to v1.54.0; v1.55.0
+# retired it, so a deployment still pointing there would 500 on every call.
+# Only a block that still fronts loopback :8100 is touched; it is replaced
+# whole by the cloud deployment the template ships (the backup keeps the old
+# one). Anything else under that name is the operator's and is left alone.
+def item_end(rows, start, dash):
+    """Index just past the last content row of the list item at rows[start]."""
+    end, k = start + 1, start + 1
+    while k < len(rows):
+        r = rows[k]
+        body = r.strip()
+        ind = len(r) - len(r.lstrip())
+        if body and not body.startswith("#"):
+            if ind <= dash:
+                break
+            end = k + 1
+        k += 1
+    return end
+
+i = 0
+while i < len(out):
+    m = re.match(r"^(\s*)-\s*model_name:\s*['\"]?schematron['\"]?\s*(#.*)?$", out[i])
+    if not m:
+        i += 1
+        continue
+    dash = len(m.group(1))
+    end = item_end(out, i, dash)
+    block = "\n".join(out[i:end])
+    if not re.search(r"api_base:\s*['\"]?http://(127\.0\.0\.1|localhost):8100/", block):
+        i = end
+        continue
+    a, b = " " * (dash + 2), " " * (dash + 4)
+    body = [
+        f"{a}litellm_params:",
+        f"{b}model: openrouter/inference-net/schematron-v2-turbo",
+        f"{b}api_key: os.environ/OPENROUTER_API_KEY",
+        f"{b}temperature: 0",
+        f"{b}timeout: 600",
+        f"{b}stream_timeout: 60",
+        f"{b}extra_body:",
+        f"{b}  provider:",
+        f"{b}    sort: throughput",
+        f"{a}model_info:",
+        f"{b}public: true",
+        f"{b}id: or-schematron-v2-turbo-primary",
+    ]
+    out[i + 1:end] = body
+    changed += 1
+    print("    schematron: moved off the retired local backend (:8100) to "
+          "OpenRouter schematron-v2-turbo")
+    i += 1 + len(body)
+
+if not changed:
+    print("    local lanes: nothing retired to migrate")
+    sys.exit(0)
+bak = f"{path}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.ferry.bak"
+shutil.copy2(path, bak)
+tmp = path + ".ferry-migrate.tmp"
+with open(tmp, "w") as f:
+    f.write("\n".join(out))
+os.replace(tmp, path)
+print(f"    local lanes: migrated {changed} line(s) to Inkling 2 Mini on :8092 "
+      f"(previous config kept as {os.path.basename(bak)})")
+MIGRATE_PY
+}
+migrate_retired_local_lanes || die "could not migrate the retired local lanes in $ROUTE_CONFIG; nothing was restarted."
+
 # Seed before validating: the validator fails closed on a referenced-but-unset
 # var, so a fresh master_key adoption would never get past this point without
 # a key to find.
@@ -402,6 +502,20 @@ else
   # restarted. This is the whole reason the default is cheap.
   say ">>> Bouncing the proxy (GPU lanes left running)..."
   "$FERRY_BIN" up --route --port "$PORT"
+  # A pre-v1.55.0 local server left running keeps serving a retired model (or
+  # holds a retired port) until the GPU lanes reload; this path never reloads
+  # them, so say so instead of letting the route 404 on the new model id.
+  _stale_local=""
+  for _p in 8093 8100; do
+    lsof -nP -iTCP:"$_p" -sTCP:LISTEN >/dev/null 2>&1 && _stale_local="$_stale_local :$_p"
+  done
+  _orch_pid="$(lsof -t -iTCP:"$LOCAL_ORCH_PORT" -sTCP:LISTEN 2>/dev/null | head -1)"
+  if [[ -n "$_orch_pid" ]] && ! ps -p "$_orch_pid" -o args= 2>/dev/null | grep -q "Inkling-2-Mini"; then
+    _stale_local="$_stale_local :$LOCAL_ORCH_PORT"
+  fi
+  if [[ -n "$_stale_local" ]]; then
+    warn "retired local model server(s) still running on$_stale_local: run 'ferry update --host --full' to reload onto Inkling 2 Mini."
+  fi
 fi
 
 # Share server: it must be STOPPED before it is started. `ferry share` scans
@@ -606,8 +720,8 @@ fi
 
 # --- 7. Verify against the running endpoint ---------------------------------
 # Nothing above proves the lanes answer. Ask the endpoint, then check the local
-# backends separately: litellm lists local-orch and local-sub whether or not an
-# MLX server is behind them, so "listed" is not "reachable" and reporting the
+# backend separately: litellm lists local-orch and local-sub whether or not an
+# MLX server is behind them (both front the one server on :LOCAL_ORCH_PORT), so "listed" is not "reachable" and reporting the
 # listing as health is how a dead GPU lane stays invisible until a client hits it.
 echo ""
 say ">>> Verifying..."
@@ -617,14 +731,14 @@ if local_opted_in || (( ${RELAUNCH_LOCAL:-0} )); then
 elif (( ! FULL )) && local_lanes_running; then
   LOCAL_WANTED=1
 fi
-python3 - "$PORT" "$ROUTE_CONFIG" "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" "$SECRETS" "$LOCAL_WANTED" <<'PYEOF' || RESET_FAILED=1
+python3 - "$PORT" "$ROUTE_CONFIG" "$LOCAL_ORCH_PORT" "$SECRETS" "$LOCAL_WANTED" <<'PYEOF' || RESET_FAILED=1
 import json, os, re, socket, sys, urllib.error, urllib.request
 
-port, cfg_path, orch_port, sub_port, secrets_path = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
-# 6th argv: "1" when the operator opted in to the local GPU lanes (or they were
+port, cfg_path, orch_port, secrets_path = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4])
+# 5th argv: "1" when the operator opted in to the local GPU lanes (or they were
 # running), so a DOWN backend is a fault. "0" = local lanes are off by design.
-local_wanted = len(sys.argv) > 6 and sys.argv[6] == "1"
+local_wanted = len(sys.argv) > 5 and sys.argv[5] == "1"
 
 # v1.22.0: general_settings.master_key gates /v1/models behind a bearer.
 # Resolve the key the way ferry does — shell first, then secrets.env (the same
@@ -739,8 +853,8 @@ for c in CONFIGS:
     else:
         print(f"    {os.path.basename(p)}: {' '.join(sorted(wanted))} ✓")
 
-# The local backends, probed directly. litellm lists these lanes regardless.
-for label, p in (("local-orch", orch_port), ("local-sub", sub_port)):
+# The local backend, probed directly. litellm lists these lanes regardless.
+for label, p in (("local-orch + local-sub", orch_port),):
     s = socket.socket(); s.settimeout(1)
     up = s.connect_ex(("127.0.0.1", p)) == 0
     s.close()

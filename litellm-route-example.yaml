@@ -32,15 +32,16 @@
 #                        with no model fallback in domestic or international
 #                        fleets; this template provisions domestic only.
 #   schematron         -> HTML→JSON STRUCTURED EXTRACTION TOOL LANE (used by
-#                        cdp-toolkit extract_page). Since v1.36.0 this runs ON
-#                        THE HOST GPU: Schematron-8B 8-bit via mlx_vlm.server on
-#                        :8100. Not one of the four agent role lanes, and
+#                        cdp-toolkit extract_page). Off-box since v1.55.0:
+#                        OpenRouter schematron-v2-turbo (it ran on the host GPU
+#                        in v1.36.0 to v1.54.0). Not one of the four agent role lanes, and
 #                        deliberately NOT fleet-prefixed — see the block below.
-#   schematron-cloud   -> the SAME job off-box (OpenRouter schematron-v2-turbo),
-#                        as a separate lane you ask for BY NAME. Nothing falls
-#                        back to it from `schematron`; that is on purpose.
-#   local-orch         -> the host GPU's "smart" model, via mlx_vlm.server on :8092
-#   local-sub          -> the host GPU's cheap fan-out model, via mlx_vlm.server on :8093
+#   schematron-cloud   -> the same cloud extractor under its own name (kept so
+#                        clients that pinned it in v1.36.0 to v1.54.0 keep
+#                        working). Nothing falls back to it from `schematron`.
+#   local-orch         -> the host GPU's model (Inkling 2 Mini, MLX 4-bit, DSpark
+#                        draft), via mlx_vlm.server on :8092
+#   local-sub          -> the SAME server as local-orch (one local model, two names)
 #
 # FOUR cloud roles allow separate model and fallback choices: driver,
 # substantive worker, exploration worker, and title/summary lane.
@@ -364,33 +365,20 @@ model_list:
   # `local-orch`/`local-sub`, and like them it lands in Signal Studio's
   # "Shared" view rather than a fleet tab.
   #
-  # LOCAL-FIRST IS NOW EXPRESSIBLE (v1.36.0, 2026-09-12). It was not before, and
-  # the comment that used to sit here explained why: a route-config deployment
-  # cannot CONJURE an MLX server, it can only FRONT one that is already running,
-  # and `ferry up` launched exactly two mlx_vlm.server processes (local-orch on
-  # :8092, local-sub on :8093). Pointing `openai/<some-extraction-model>` at a
-  # loopback port nobody served would have 500'd on every call. v1.36.0 removes
-  # exactly that obstacle: ferry-serve.zsh now launches a THIRD MLX lane,
-  # `local-schematron`, on :8100 — in stack mode, and behind
-  # `ferry up --schematron` too — so this deployment fronts a real warm backend.
+  # OFF-BOX SINCE v1.55.0 (#7). v1.36.0 to v1.54.0 served this lane from a local
+  # MLX backend (Schematron-8B 8-bit, :8100). v1.55.0 made Inkling 2 Mini the
+  # host's ONLY local model, so `schematron` now runs the same cloud extractor
+  # as `schematron-cloud` (OpenRouter schematron-v2-turbo). It stays its OWN
+  # deployment, not an alias of `schematron-cloud`: litellm reads `fallbacks` by
+  # the raw model string, and the empty fallback entry below must keep applying
+  # to this name. Its model_info.id differs from `schematron-cloud`'s because
+  # ids are unique across the whole model_list.
   #
-  # The model is `pchamart/schematron8B-mlx-8bit`: an 8-bit MLX quant of
-  # inference-net/Schematron-8B, ~8.5GB resident. The string after `openai/` is
-  # sent to the backend VERBATIM and MUST be the exact HuggingFace id mlx_vlm
-  # preloaded — same rule as the two local lanes below. Keep it in lockstep with
-  # LOCAL_MODEL_SCHEMATRON in lib/ferry-core.zsh.
+  # NO FALLBACK, DELIBERATELY: a different extraction model behind the same
+  # name would change output shapes, which a schema-pinned consumer must
+  # never see silently.
   #
-  # NO FALLBACK TO THE CLOUD, DELIBERATELY. The cloud deployment still exists —
-  # as its OWN lane, `schematron-cloud`, immediately below — but nothing routes
-  # to it automatically. Same doctrine as local-orch/local-sub: the point of a
-  # local lane is that the request stays on this machine, so a dead GPU lane must
-  # surface as an error rather than silently shipping the page off-box. It is
-  # also the schema-pinning rule: schematron-8B and schematron-v2-turbo are
-  # different models with different extraction behaviour, and a consumer that has
-  # pinned a schema to one must never be swapped onto the other mid-flight. A
-  # caller that WANTS the cloud model asks for it by name.
-  #
-  # PROMPT CONTRACT — THE CLIENT'S JOB, NOT FERRY'S. Schematron expects the JSON
+  # PROMPT CONTRACT: THE CLIENT'S JOB, NOT FERRY'S. Schematron expects the JSON
   # schema INSIDE the user message: system "You are a helpful assistant", user =
   # "You are going to be given a JSON schema ... The schema is as
   # follows:\n\n<schema>\n\nHere is the HTML page:\n\n<html>\n\nMAKE SURE ITS
@@ -399,26 +387,27 @@ model_list:
   #
   # temperature 0: extraction is deterministic by design. No reasoning block:
   # this is a fine-tuned extractor, not a reasoning model, and the role lanes'
-  # `reasoning.effort` shapes do not apply. `timeout` overrides the global
-  # request_timeout — a cold deep-context prefill on-GPU can outrun it.
+  # `reasoning.effort` shapes do not apply.
   - model_name: schematron
     litellm_params:
-      model: openai/pchamart/schematron8B-mlx-8bit
-      api_base: http://127.0.0.1:8100/v1
-      api_key: "local"      # required-but-unused placeholder; mlx_vlm.server has no --api-key
+      model: openrouter/inference-net/schematron-v2-turbo
+      api_key: os.environ/OPENROUTER_API_KEY
       temperature: 0
       timeout: 600
+      stream_timeout: 60
+      extra_body:
+        provider:
+          sort: throughput    # fastest provider this minute, same rule as every openrouter/ deployment above
     model_info:
-      public: true        # advertised in /v1/models — a lane, not a hop
-      id: local-schematron-mlx
+      public: true        # advertised in /v1/models: a lane, not a hop
+      id: or-schematron-v2-turbo-primary
 
   # -- schematron-cloud: the OFF-BOX extraction lane, by explicit request ------
-  # The former `schematron` primary, kept as a lane of its own so the cloud
-  # deployment stays reachable without being reachable BY ACCIDENT. Nothing
-  # falls back to it (see router_settings.fallbacks: `schematron-cloud` carries
-  # an empty list, exactly like `schematron`). Ask for it by name when you want
-  # OpenRouter to do the extraction — e.g. the host GPU is busy, the page is
-  # huge, or you are A/B-ing the two extractors.
+  # Since v1.55.0 the same model as `schematron` above. It was the by-name cloud
+  # alternative while `schematron` ran on the host GPU (v1.36.0 to v1.54.0), and
+  # stays a lane so clients that pinned the name keep working. Nothing falls
+  # back to it (see router_settings.fallbacks: `schematron-cloud` carries an
+  # empty list, exactly like `schematron`).
   - model_name: schematron-cloud
     litellm_params:
       model: openrouter/inference-net/schematron-v2-turbo
@@ -434,8 +423,8 @@ model_list:
       id: or-schematron-v2-turbo
 
   # -- LOCAL GPU lanes: the host's own MLX models, addressable by name ---------
-  # `ferry up` launches one mlx_vlm.server per lane on an internal loopback port
-  # and these two deployments front them, so a GPU model is just another lane on
+  # `ferry up` launches ONE mlx_vlm.server (Inkling 2 Mini) on internal loopback
+  # :8092 and these two deployments both front it, so a GPU model is just another lane on
   # the same endpoint as the cloud ones. Three things matter here:
   #
   #   1. The string after `openai/` is sent to the backend VERBATIM and MUST be
@@ -454,7 +443,7 @@ model_list:
   # `ferry up --route`); calls to them simply fail until the backend is up.
   - model_name: local-orch
     litellm_params:
-      model: openai/mlx-community/Qwen3.8-27B-nvfp4
+      model: openai/lmstudio-community/Inkling-2-Mini-MLX-4bit
       api_base: http://127.0.0.1:8092/v1
       api_key: "local"
       timeout: 1800
@@ -464,8 +453,8 @@ model_list:
 
   - model_name: local-sub
     litellm_params:
-      model: openai/mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4
-      api_base: http://127.0.0.1:8093/v1
+      model: openai/lmstudio-community/Inkling-2-Mini-MLX-4bit
+      api_base: http://127.0.0.1:8092/v1
       api_key: "local"
       timeout: 1800
     model_info:

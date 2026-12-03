@@ -131,7 +131,7 @@ Ollama and LM Studio are excellent local runtimes; a raw LiteLLM proxy is a grea
 
 ## Quickstart
 
-**1 · Host (your Mac).** One line installs `uv`, MLX inference (`mlx-vlm`), the cloud proxy (`litellm`), and links the `ferry` CLI globally. The local GPU lanes are **opt-in**: the ~42 GB of local models are downloaded only with `--with-local` (or `FERRY_LOCAL=1`):
+**1 · Host (your Mac).** One line installs `uv`, MLX inference (`mlx-vlm`), the cloud proxy (`litellm`), and links the `ferry` CLI globally. The local GPU lanes are **opt-in**: the ~16 GB local model is downloaded only with `--with-local` (or `FERRY_LOCAL=1`):
 
 ```bash
 curl -fsSL https://github.com/sblattj/llm-ferry/archive/refs/heads/main.tar.gz | tar xz && ./llm-ferry-main/host-bootstrap.sh
@@ -211,7 +211,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## The stack — eight lanes on one endpoint
 
-`ferry up -c/-m` serves **one** model. Plain **`ferry up`** serves the **cloud lanes** of the stack. **`ferry up --with-local`** (or `FERRY_LOCAL=1` in the shell or `~/.config/ferry/secrets.env`, which makes a plain `ferry up` do the same) serves the full **stack**: eight named **lanes** on a single OpenAI-compatible endpoint, driven by a [LiteLLM config](https://docs.litellm.ai/docs/proxy/configs) plus three local MLX servers. **The three local GPU lanes (~42 GB of weights) never start or download unless you opt in.**
+`ferry up -c/-m` serves **one** model. Plain **`ferry up`** serves the **cloud lanes** of the stack. **`ferry up --with-local`** (or `FERRY_LOCAL=1` in the shell or `~/.config/ferry/secrets.env`, which makes a plain `ferry up` do the same) serves the full **stack**: eight named **lanes** on a single OpenAI-compatible endpoint, driven by a [LiteLLM config](https://docs.litellm.ai/docs/proxy/configs) plus one local MLX server. **The two local GPU lanes (one ~16 GB model) never start or download unless you opt in.**
 
 | Lane | Where it runs | What it is |
 |---|---|---|
@@ -219,14 +219,14 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 | **`medium`** | cloud | General work when advertised; the domestic template runs GPT-5.6 Terra at xhigh with an OpenRouter Terra fallback |
 | **`flash`** | cloud | Explore worker; the domestic template runs GPT-5.6 Luna at xhigh, then Gemini Flash Latest, then Terra |
 | **`super-flash`** | cloud | Compaction, title, and summary; `openrouter/~google/gemini-flash-latest` at minimal reasoning with throughput routing and no fallback |
-| **`schematron`** | host GPU | HTML→JSON structured extraction at temperature 0, **on-machine** (`pchamart/schematron8B-mlx-8bit`, an 8-bit MLX quant, on internal port 8100); no fallback; used by cdp-toolkit `extract_page` |
-| **`schematron-cloud`** | cloud | The same extraction job off-box (`openrouter/inference-net/schematron-v2-turbo`, temperature 0). A lane you ask for **by name** — nothing falls back to it, deliberately |
-| **`local-orch`** | host GPU | The smart local model (Qwen 3.8-27B nvfp4 + MTP speculative draft) |
-| **`local-sub`** | host GPU | The cheap local fan-out model (Nemotron 3 Nano 30B A3B NVFP4) |
+| **`schematron`** | cloud | HTML→JSON structured extraction at temperature 0 (`openrouter/inference-net/schematron-v2-turbo`); no fallback; used by cdp-toolkit `extract_page`. It ran on the host GPU in v1.36.0 to v1.54.0; v1.55.0 moved it off-box so Inkling is the only local model |
+| **`schematron-cloud`** | cloud | The same model as `schematron`, kept as its own lane for clients that bind to this name. Nothing falls back to it, deliberately |
+| **`local-orch`** | host GPU | The smart local model (Inkling-2-Mini MLX 4-bit + DSpark speculative draft, on the one server shared with `local-sub`) |
+| **`local-sub`** | host GPU | The local fan-out model: the same Inkling-2-Mini server as `local-orch` (one process on :8092) |
 
 A lane **name is the contract** — the model behind it is swappable on the host without editing a single client, which is why lanes are named for their *role*, not a model id: clients just send `{"model":"local-sub",…}` to the endpoint like any OpenAI model.
 
-**How it fits together.** LiteLLM on `:8090` is the only door. The three GPU lanes are `mlx_vlm.server` processes on internal loopback ports that LiteLLM fronts as ordinary OpenAI-compatible backends — a local and a cloud model are indistinguishable to a client apart from the name it asks for. The extraction lane can also run **beside** the stack on its own door (`:8094`) with `ferry up --schematron`, so a scraper workload never disturbs the main endpoint. The first run seeds `~/.config/ferry/litellm.yaml` from [`litellm-route-example.yaml`](litellm-route-example.yaml) and **stops** for you to edit it — the `domestic.heavy`/`domestic.medium` primaries log in through the ChatGPT device-code session (no API key); the OpenRouter routes want `OPENROUTER_API_KEY` — then re-run.
+**How it fits together.** LiteLLM on `:8090` is the only door. The two GPU lanes are served by one `mlx_vlm.server` process (Inkling-2-Mini on :8092 for both `local-orch` and `local-sub`) on an internal loopback port that LiteLLM fronts as ordinary OpenAI-compatible backends: a local and a cloud model are indistinguishable to a client apart from the name it asks for. The extraction lane can also run **beside** the stack on its own door (`:8094`) with `ferry up --schematron`, so a scraper workload never disturbs the main endpoint; that door needs no GPU. The first run seeds `~/.config/ferry/litellm.yaml` from [`litellm-route-example.yaml`](litellm-route-example.yaml) and **stops** for you to edit it (the `domestic.heavy`/`domestic.medium` primaries log in through the ChatGPT device-code session (no API key); the OpenRouter routes want `OPENROUTER_API_KEY`), then re-run.
 
 Routing rules the template ships with (each with full forensic detail in [Deep dives](docs/deep-dives.md#route-config-forensics)):
 
@@ -273,13 +273,12 @@ Fleet internals — sticky-selection vs `FERRY_FLEET` visibility, the strict hos
 
 ## The local GPU lanes
 
-The local GPU lanes are **opt-in**. All three run under `mlx-vlm` and start together with `ferry up --with-local` (or a plain `ferry up` when `FERRY_LOCAL=1`); each can also be served alone on `:8090` with `ferry up --local-orch` / `--local-sub` / `--local-schematron`. Fetch the weights with `ferry install --with-local`. `./host-reset.sh --full` relaunches them only if you opted in or they were already running.
+The local GPU lanes are **opt-in**. Both lanes run under `mlx-vlm` (one server) and start together with `ferry up --with-local` (or a plain `ferry up` when `FERRY_LOCAL=1`); each can also be served alone on `:8090` with `ferry up --local-orch` / `--local-sub`. Fetch the weights with `ferry install --with-local`. `./host-reset.sh --full` relaunches them only if you opted in or they were already running.
 
-- **`local-orch` — Qwen 3.8-27B nvfp4** (~15 GB) with an MTP speculative draft model. The heavier, more capable local model, and the only local lane with a drafter.
-- **`local-sub` — NVIDIA Nemotron 3 Nano 30B A3B NVFP4** (~18 GB). A `nemotron_h` hybrid MoE whose KV cache is ~6 KB/token — under 1 GB per 128k-token agent stream — which is what makes it the right lane for **concurrent subagents**.
-- **`schematron` — Schematron-8B, 8-bit MLX** (~8.5 GB). An HTML→JSON structured-extraction fine-tune of Llama-3.1-8B with an unquantized KV cache for verbatim copying out of the prompt. The model expects the JSON schema inside the user message; ferry fronts it verbatim and rewrites no prompts.
+- **`local-orch` and `local-sub`: Inkling-2-Mini, MLX 4-bit** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, ~16 GB). One `mlx_vlm.server` on internal `127.0.0.1:8092` serves both lane names, so the driver and the fan-out workers share one resident copy of the weights. It runs with a **DSpark speculative drafter** (`~/.local/share/llm-ferry/drafters/Inkling-2-Mini-DSpark`, ~0.6 GB, built by `ferry install --with-local` from the MTP head of `thinkingmachines/Inkling-2-Mini` via `mlx_vlm.split_mtp`) passed with `--draft-block-size 5`: about 56 tok/s decode through `mlx_vlm.server`, peak memory about 22 GB. KV quantization is off by default on this lane, because draft verification crashes on a quantized KV cache. mlx-vlm is pinned to 0.8.1. Port 8093 is retired.
+- **Retired in v1.55.0:** the Qwen3.8-27B nvfp4 (`local-orch`), Nemotron 3 Nano (`local-sub`, :8093) and Schematron-8B (`schematron`, :8100) local lanes. `./host-reset.sh` rewrites a route config that still points at them, with a backup, and `ferry down` still frees the retired ports.
 
-All three are **defaults** — swap any of them for an MLX-compatible model your Mac's unified memory can hold via `LOCAL_MODEL_ORCH` / `LOCAL_MODEL_SUB` / `LOCAL_MODEL_SCHEMATRON` in `lib/ferry-core.zsh` (then `./build.zsh`). Running all three keeps ~42 GB of weights resident before any KV cache; the governor below keeps that safe, with per-lane overrides (`LOCAL_SUB_MAX_KV`, …) to shrink one lane without touching the others.
+These are **defaults**: swap the model for an MLX-compatible one your Mac's unified memory can hold via `LOCAL_MODEL_ORCH` / `LOCAL_MODEL_SUB` in `lib/ferry-core.zsh` (then `./build.zsh`). The Inkling server keeps ~16 GB of weights resident before any KV cache; the governor below keeps that safe, with per-lane overrides (`LOCAL_SUB_MAX_KV`, …) to shrink one lane without touching the others.
 
 ## Dashboards & observability
 
@@ -309,14 +308,14 @@ Ferry supplies **confidentiality, not delivery** — a deliberate limit that kee
 
 ## Ports
 
-**8090** endpoint · **8091** dashboard · **8094** extraction door · **8095** LAN share · **8096** HF proxy · **8097** forward proxy · **8098** relay · **8099** VNC viewer · **8101** default tmux/ssh publish port · **8092/8093/8100** internal MLX backends · **9099** netcat — the full table with who starts each: [Deep dives](docs/deep-dives.md#ports).
+**8090** endpoint · **8091** dashboard · **8094** extraction door · **8095** LAN share · **8096** HF proxy · **8097** forward proxy · **8098** relay · **8099** VNC viewer · **8101** default tmux/ssh publish port · **8092** internal MLX backend · **9099** netcat; the full table with who starts each: [Deep dives](docs/deep-dives.md#ports).
 
 ## Ferrying models & files across the LAN
 
 `ferry` moves whole models (from the host's local HuggingFace cache) and arbitrary files/dirs from the **host** to a **client**, over three transports:
 
 ```bash
-ferry pull mlx-community/Qwen3.8-27B-nvfp4 --host your-mac.local   # http: stream from the host's HF cache (8095)
+ferry pull lmstudio-community/Inkling-2-Mini-MLX-4bit --host your-mac.local   # http: stream from the host's HF cache (8095)
 ferry pull org/model --host your-mac.local --transport hf          # EXPERIMENTAL: through the host's HF proxy
 ferry offer ~/datasets/eval.jsonl                                  # host: record files for clients (name = basename)
 ferry offer --as evals ~/datasets/v2                               # host: choose the name clients ask for
@@ -424,7 +423,7 @@ ferry opencode --key <master-key>     # or: ferry claude --key <master-key>
 
 **KV-cache memory governor:** local launches ship with `--kv-bits 4`, `--max-kv-size 131072`, `--max-num-seqs 4`, and `APC_NUM_BLOCKS=512`. Measured on a 128GB M5 Max during a 121k-token agentic session: peak GPU footprint dropped **97 GB → 56 GB**, idle retained memory fell **57 GB → 35 GB**, and decode ran **~60% faster**. Monitor live usage with `footprint <pid>` (`ps` RSS does not show Metal wired memory) — `ferry status` prints it per lane. Disable any knob by setting it to `""` in `lib/ferry-core.zsh`, or govern one lane only with the per-lane overrides (`LOCAL_ORCH_MAX_KV`, `LOCAL_SUB_MAX_SEQS`, …).
 
-Measured known issues — the `local-orch` deep-prefill streaming crash (self-recovering), the MTP-draft + quantized-KV crash and the config it shipped to avoid it, empty `/compact` summaries on huge sessions, and the auto-patched `nemotron_h` batching bug — live in [Deep dives](docs/deep-dives.md#local-model-known-issues).
+Measured known issues (the `local-orch` deep-prefill streaming crash (self-recovering), the draft + quantized-KV crash (still true for the DSpark draft, so the Inkling lane runs with KV quantization off) and the config that avoids it, and empty `/compact` summaries on huge sessions) live in [Deep dives](docs/deep-dives.md#local-model-known-issues).
 
 ## Platform support
 

@@ -469,34 +469,35 @@ class TestSchematronFilter(unittest.TestCase):
             cls.filtered = yaml.safe_load(fh)
 
     def test_stdout_is_the_upstream_model_for_the_banner(self):
-        # v1.36.0: the primary is the LOCAL MLX backend, so the banner's
-        # upstream is the HuggingFace id mlx_vlm preloaded, not an OpenRouter
-        # model string. The filter is unchanged — it prints deployments[0] —
-        # but what deployments[0] IS has moved on-machine.
+        # v1.55.0: the lane is off-box again, so the banner's upstream is the
+        # OpenRouter model string. The filter is unchanged (it prints
+        # deployments[0]); what deployments[0] IS moved back to the cloud.
         self.assertEqual(self.proc.stdout.strip(),
-                         "openai/pchamart/schematron8B-mlx-8bit")
+                         "openrouter/inference-net/schematron-v2-turbo")
 
     def test_model_list_is_exactly_the_schematron_deployment(self):
         self.assertEqual(len(self.filtered["model_list"]), 1)
         dep = self.filtered["model_list"][0]
         self.assertEqual(dep["model_name"], "schematron")
         self.assertEqual(dep["litellm_params"]["model"],
-                         "openai/pchamart/schematron8B-mlx-8bit")
-        self.assertEqual(dep["litellm_params"]["api_base"],
-                         "http://127.0.0.1:8100/v1")
+                         "openrouter/inference-net/schematron-v2-turbo")
+        self.assertNotIn("api_base", dep["litellm_params"],
+                         "the retired :8100 backend must not come back")
         self.assertEqual(dep["litellm_params"]["temperature"], 0)
         self.assertIs(dep["model_info"]["public"], True)
 
     def test_the_cloud_sibling_does_not_ride_along(self):
         """`schematron-cloud` is a DIFFERENT lane, and this door serves one.
 
-        The filter matches model_name EXACTLY, so the sibling is excluded — but
-        a substring-matching regression would quietly make the cloud extractor
-        callable through a door whose whole point is that it is local.
+        The filter matches model_name EXACTLY, so the sibling is excluded; a
+        substring-matching regression would publish a second name on a door
+        whose catalogue is one lane.
         """
         names = [m["model_name"] for m in self.filtered["model_list"]]
         self.assertNotIn("schematron-cloud", names)
-        self.assertNotIn("openrouter/", open(self.dst).read())
+        self.assertNotIn("or-schematron-v2-turbo\n", open(self.dst).read())
+        ids = [m["model_info"]["id"] for m in self.filtered["model_list"]]
+        self.assertEqual(ids, ["or-schematron-v2-turbo-primary"])
 
     def test_no_other_lane_or_hop_leaks_into_the_door(self):
         text = open(self.dst).read()
@@ -535,250 +536,119 @@ class TestSchematronFilter(unittest.TestCase):
         self.assertFalse(os.path.exists(dst2), "a failed filter must not write a config")
 
 
-class TestLocalSchematronLane(unittest.TestCase):
-    """v1.36.0: the `schematron` lane runs ON THE HOST GPU as a third MLX lane.
+class TestLocalSchematronRetired(unittest.TestCase):
+    """v1.55.0 (#7): the local `schematron` MLX lane (:8100) is retired.
 
-    Everything here reads the GENERATED `ferry`, because that single file is
-    what actually ships — an edit to lib/ferry-*.zsh that is never rebuilt is
-    exactly the regression these assertions exist to catch.
+    Inkling 2 Mini is the host's only local model, so the `schematron` lane
+    name stays (clients bind to it) but runs off-box. Everything here reads the
+    GENERATED `ferry`, because that single file is what ships.
 
     The invariants:
 
-      * the lane has its own model, log, governor and port, and the port is
-        claimed by nothing else;
-      * plain `ferry up` launches THREE mlx lanes, not two, and waits on all
-        three;
-      * `ferry up --schematron` now has a backend to start, and REUSES a warm
-        one rather than reaping a lane the main stack may be serving through;
-      * `ferry down` (both forms) and `ferry status` know about the new port.
+      * no Schematron model, port, log or governor constants remain in code;
+      * nothing launches or waits on a `local-schematron` MLX server;
+      * `--local-schematron` explains the retirement and exits 1;
+      * the `--schematron` door launches no backend and needs no GPU, and
+        still refuses (never reaps) a foreign holder of its own port;
+      * `ferry down` and the relay still cover the retired port, so a host
+        upgraded mid-run does not strand an old server.
     """
 
     @classmethod
     def setUpClass(cls):
         with open(FERRY) as fh:
             cls.src = fh.read()
+        cls.code = "\n".join(l for l in cls.src.splitlines()
+                             if not l.strip().startswith("#"))
 
-    # ---- constants -------------------------------------------------------
-    def test_lane_constants_exist(self):
-        self.assertIn('LOCAL_MODEL_SCHEMATRON="pchamart/schematron8B-mlx-8bit"',
-                      self.src)
-        self.assertIn('LOCAL_DRAFT_SCHEMATRON=""', self.src)
-        self.assertIn('LOCAL_SCHEMATRON_LOG="$LOG_DIR/local-schematron-'
-                      '$LOCAL_SCHEMATRON_PORT.log"', self.src)
+    def _fn(self, name):
+        m = re.search(r"^%s\(\) \{\n.*?^\}$" % re.escape(name), self.src, re.S | re.M)
+        self.assertIsNotNone(m, "%s() is missing from ferry" % name)
+        return m.group(0)
 
-    def test_kv_governor_is_unquantized_at_full_context(self):
-        """bf16 KV is a deliberate choice, not an omission.
-
-        8 kv heads x 128 head dim x 32 layers x 2 x 2 bytes = 131 KB/token, so
-        the full 128k window is affordable; quantizing would cost fidelity on a
-        lane whose job is verbatim copying. An empty KV_BITS drops the flag
-        entirely (see _ferry_launch_mlx), which is the point.
-        """
-        self.assertIn('LOCAL_SCHEMATRON_KV_BITS=""', self.src)
-        self.assertIn('LOCAL_SCHEMATRON_MAX_KV="${LOCAL_SCHEMATRON_MAX_KV:-131072}"',
-                      self.src)
-        # Deep prefill, shallow decode: concurrency grows KV faster than
-        # throughput, so this lane admits fewer sequences than the others.
-        self.assertIn('LOCAL_SCHEMATRON_MAX_SEQS="${LOCAL_SCHEMATRON_MAX_SEQS:-2}"',
-                      self.src)
-        self.assertIn('LOCAL_SCHEMATRON_APC_BLOCKS="${LOCAL_SCHEMATRON_APC_BLOCKS:'
-                      '-$LOCAL_APC_BLOCKS}"', self.src)
-
-    def test_port_default_and_env_override(self):
-        self.assertIn(
-            'LOCAL_SCHEMATRON_PORT="${FERRY_LOCAL_SCHEMATRON_PORT:-8100}"', self.src)
-        # 8100 must be claimed by nothing else in the shipped script: the only
-        # other mentions of the literal are comments.
-        for line in self.src.splitlines():
-            if "8100" in line and "LOCAL_SCHEMATRON_PORT" not in line:
-                self.assertEqual(line.strip()[:1], "#",
-                                 "8100 is claimed outside the lane's own "
-                                 "declaration: %r" % line)
-
-    def test_relay_reserves_the_lane_port(self):
-        # A client exposure must never shadow an internal inference backend.
-        # Asserted in its grouping with the other two MLX lane ports, which is
-        # what it is: internal plumbing, not a door.
-        self.assertIn("$LOCAL_ORCH_PORT,$LOCAL_SUB_PORT,$LOCAL_SCHEMATRON_PORT",
-                      self.src)
-
-    # ---- the stack -------------------------------------------------------
-    def _launch_mlx_labels(self, block):
-        return re.findall(r'_ferry_launch_mlx "([\w-]+)"', block)
-
-    def _stack_block(self):
-        m = re.search(r'if \[\[ "\$LAUNCH_MODE" == "stack" \]\]; then(.*?)'
-                      r'\n  elif \[\[ "\$LAUNCH_MODE" == "local-orch"',
-                      self.src, re.S)
-        self.assertIsNotNone(m, "the stack branch of cmd_up is missing")
-        return m.group(1)
-
-    def test_stack_launches_three_mlx_lanes(self):
-        labels = self._launch_mlx_labels(self._stack_block())
-        self.assertEqual(labels, ["local-orch", "local-sub", "local-schematron"],
-                         "the stack must launch all three MLX lanes, in order")
-
-    def test_stack_passes_the_lane_its_own_port_log_and_governor(self):
-        block = self._stack_block()
-        m = re.search(r'_ferry_launch_mlx "local-schematron" (.*?)\n\n', block, re.S)
-        self.assertIsNotNone(m, "the local-schematron launch line is missing")
-        call = m.group(1)
-        for arg in ('"$LOCAL_MODEL_SCHEMATRON"', '"$LOCAL_DRAFT_SCHEMATRON"',
-                    '"$LOCAL_SCHEMATRON_PORT"', '"$LOCAL_SCHEMATRON_LOG"',
-                    '"$LOCAL_SCHEMATRON_KV_BITS"', '"$LOCAL_SCHEMATRON_MAX_KV"',
-                    '"$LOCAL_SCHEMATRON_MAX_SEQS"', '"$LOCAL_SCHEMATRON_APC_BLOCKS"'):
-            self.assertIn(arg, call,
-                          "the stack launch drops %s — a lane launched with "
-                          "another lane's governor is the silent failure" % arg)
-
-    def test_stack_frees_the_port_before_launching(self):
-        self.assertIn('_ferry_free_port "$LOCAL_SCHEMATRON_PORT"',
-                      self._stack_block())
-
-    def test_stack_waits_for_the_lane_to_be_warm(self):
-        """A 200 on /v1/models IS the weights-resident signal for an MLX lane.
-
-        900s, like the other two: a cold 8.5GB load out of the HF cache
-        legitimately takes tens of seconds, and more when three lanes stream
-        concurrently.
-        """
-        block = self._stack_block()
-        self.assertIn(
-            '_ferry_wait_http "http://127.0.0.1:$LOCAL_SCHEMATRON_PORT/v1/models"',
-            block)
-        m = re.search(r'\$LOCAL_SCHEMATRON_PORT/v1/models" "local-schematron" (\d+)',
-                      block)
-        self.assertIsNotNone(m, "the lane's readiness wait has no timeout")
-        self.assertEqual(m.group(1), "900")
-
-    # ---- the --schematron door ------------------------------------------
-    def _door_block(self):
-        m = re.search(r'elif \[\[ "\$LAUNCH_MODE" == "schematron" \]\]; then(.*?)'
-                      r'\n  fi\n(?:\}|\n  # The share server and the relay)', self.src, re.S)
+    def _door(self):
+        m = re.search(r'\n  elif \[\[ "\$LAUNCH_MODE" == "schematron" \]\]; then(.*?)\n  fi\n',
+                      self._fn("cmd_up"), re.S)
         self.assertIsNotNone(m, "the schematron door branch is missing")
         return m.group(1)
 
-    def test_the_door_launches_the_lane_behind_its_litellm_front(self):
-        block = self._door_block()
-        self.assertIn('_ferry_launch_mlx "local-schematron"', block,
-                      "the door fronts a LOCAL backend now — it must start one")
-        self.assertIn('"$LOCAL_SCHEMATRON_PORT" "$LOCAL_SCHEMATRON_LOG"', block)
+    def test_no_local_schematron_constants_remain(self):
+        for name in ("LOCAL_SCHEMATRON_", "LOCAL_MODEL_SCHEMATRON",
+                     "LOCAL_DRAFT_SCHEMATRON", "schematron8B"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, self.code)
 
-    def test_the_door_reuses_a_warm_lane_instead_of_reaping_it(self):
-        """The main stack wires the same deployment to the same port.
+    def test_nothing_launches_a_local_schematron_server(self):
+        self.assertNotIn('_ferry_launch_mlx "local-schematron"', self.src)
+        self.assertNotIn('"local-schematron" 900', self.src)
 
-        So a door that killed :$LOCAL_SCHEMATRON_PORT to claim it would take
-        extraction out from under a running stack. It must probe first and
-        launch only on a cold port — and it must never _ferry_free_port it.
-        """
-        block = self._door_block()
-        self.assertIn("$LOCAL_SCHEMATRON_PORT/v1/models", block)
-        self.assertIn("schem_lane_warm=1", block)
-        self.assertNotIn('_ferry_free_port "$LOCAL_SCHEMATRON_PORT"', block,
-                         "the companion door must never reap the shared lane")
+    def test_the_door_port_is_unchanged(self):
+        self.assertIn('SCHEMATRON_PORT="${FERRY_SCHEMATRON_PORT:-8094}"', self.src)
 
-    def test_the_door_waits_for_the_lane(self):
-        block = self._door_block()
-        m = re.search(r'\$LOCAL_SCHEMATRON_PORT/v1/models" "local-schematron" (\d+)',
-                      block)
-        self.assertIsNotNone(m, "the door does not wait for its own backend")
-        self.assertEqual(m.group(1), "900")
+    def test_the_retired_flag_explains_itself_and_fails(self):
+        head = self._fn("cmd_up")
+        arm = re.search(r"\n\s*--local-schematron\)(.*?);;", head, re.S)
+        self.assertIsNotNone(arm, "--local-schematron arm missing")
+        body = arm.group(1)
+        self.assertIn("retired in v1.55.0", body)
+        self.assertIn("exit 1", body)
+        self.assertNotIn("LAUNCH_MODE=", body)
+
+    def test_the_door_launches_no_backend(self):
+        door = self._door()
+        self.assertNotIn("_ferry_launch_mlx", door)
+        self.assertNotIn("/v1/models\" \"local-schematron\"", door)
+        self.assertIn("_ferry_launch_front", door)
+        self.assertIn('"schematron" 120 readiness', door)
 
     def test_the_door_still_refuses_a_foreign_holder_of_its_litellm_port(self):
-        """v1.35.0 behaviour, unchanged: the DOOR's port is refused, not reaped.
-
-        Adding a backend must not have quietly turned the companion door into
-        a main door that kill -9s whatever holds :8094.
-        """
+        """v1.35.0 behaviour, unchanged: the DOOR's port is refused, not reaped."""
         m = re.search(
             r'if \[\[ "\$LAUNCH_MODE" == "schematron" \]\]; then(.*?)\n  else\n',
             self.src, re.S)
         self.assertIsNotNone(m)
         self.assertIn("refuses to", m.group(1))
-        # Comments must be stripped first: this block's whole rationale comment
-        # NAMES _ferry_free_port as the thing it is declining to do, so a raw
-        # substring scan can never fail and would prove nothing.
         code = "\n".join(l for l in m.group(1).splitlines()
                          if not l.strip().startswith("#"))
         self.assertNotIn("_ferry_free_port", code)
 
-    def test_the_door_is_gated_on_apple_silicon_now_that_it_is_local(self):
+    def test_the_door_needs_no_gpu(self):
         m = re.search(r'if \[\[ "\$LAUNCH_MODE" == "stack" \|\| '
-                      r'"\$LAUNCH_MODE" == local-\* (.*?)\]\]; then', self.src)
+                      r'"\$LAUNCH_MODE" == local-\* ?(.*?)\]\]; then', self.src)
         self.assertIsNotNone(m, "the GPU prerequisite guard is missing")
-        self.assertIn('"$LAUNCH_MODE" == "schematron"', m.group(1),
-                      "the door's backend is MLX, so it needs the MLX guard")
+        self.assertNotIn("schematron", m.group(1))
 
-    # ---- the solo mode ---------------------------------------------------
-    def test_solo_flag_parses_to_its_own_mode(self):
-        self.assertIn("--local-schematron)", self.src)
-        self.assertIn('LAUNCH_MODE="local-schematron"', self.src)
+    def test_the_catalog_no_longer_offers_the_lane(self):
+        body = self._fn("select_model_from_catalog")
+        self.assertNotIn("local-schematron", body)
+        self.assertNotIn("Schematron-8B", body)
 
-    def test_solo_mode_serves_the_lane_on_the_target_port(self):
-        m = re.search(r'elif \[\[ "\$LAUNCH_MODE" == "local-schematron" \]\]; '
-                      r'then(.*?)\n  elif ', self.src, re.S)
-        self.assertIsNotNone(m, "the --local-schematron branch is missing")
-        block = m.group(1)
-        self.assertIn('_ferry_launch_mlx "local-schematron" '
-                      '"$LOCAL_MODEL_SCHEMATRON"', block)
-        self.assertIn('"$target_port" "$LOCAL_LOG"', block)
-        self.assertIn('"http://127.0.0.1:$target_port/v1/models" '
-                      '"local-schematron" 900', block)
+    def test_down_still_frees_the_retired_ports(self):
+        body = self._fn("cmd_down")
+        self.assertIn('for _p in "$LOCAL_ORCH_PORT" 8093 8100; do', body)
 
-    def test_the_interactive_catalog_offers_the_lane(self):
-        self.assertIn('options.append(("local-schematron"', self.src)
-        self.assertIn('"$chosen_model" == "local-schematron"', self.src)
+    def test_down_port_has_no_backend_to_reap(self):
+        body = self._fn("cmd_down")
+        m = re.search(r'if \[\[ -n "\$stop_port" \]\]; then(.*?)return 0', body, re.S)
+        self.assertIsNotNone(m)
+        self.assertNotIn("8100", m.group(1))
+        self.assertNotIn("SCHEMATRON", m.group(1))
 
-    # ---- down ------------------------------------------------------------
-    def test_down_frees_the_lane_port(self):
-        self.assertIn('for _p in "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" '
-                      '"$LOCAL_SCHEMATRON_PORT"; do', self.src)
+    def test_relay_still_reserves_the_retired_port(self):
+        self.assertRegex(self.src, r'local reserved="[^"]*,8093,8100,\$SCHEMATRON_PORT,')
 
-    def test_down_port_stops_the_backend_only_when_the_stack_is_gone(self):
-        """`ferry down --port 8094` owns the lane only if nothing else does.
-
-        With the main stack up, :$PORT is serving `schematron` through the very
-        same backend, so the companion door is the borrower and must leave it
-        alone. With no stack, the door owns it and must not strand ~8.5GB of
-        weights.
-        """
-        m = re.search(r'if \[\[ -n "\$stop_port" \]\]; then(.*?)\n    return 0',
-                      self.src, re.S)
-        self.assertIsNotNone(m, "the `down --port` branch is missing")
-        block = m.group(1)
-        self.assertIn('"$stop_port" == "$SCHEMATRON_PORT"', block)
-        # The stack check must come FIRST — the guard is what makes it safe.
-        guard = block.index('lsof -nP -iTCP:"$PORT" -sTCP:LISTEN')
-        reap = block.index('_ferry_free_port "$LOCAL_SCHEMATRON_PORT"')
-        self.assertLess(guard, reap,
-                        "the lane is reaped without first checking for a "
-                        "running main stack")
-
-    # ---- status ----------------------------------------------------------
-    def test_status_lists_and_labels_the_lane_port(self):
-        self.assertIn('for p in "$PORT" "$LOCAL_ORCH_PORT" "$LOCAL_SUB_PORT" '
-                      '"$LOCAL_SCHEMATRON_PORT" "$SHARE_PORT"; do', self.src)
-        self.assertIn('_label="local-schematron lane (internal)"', self.src)
-
-    def test_status_treats_it_as_an_mlx_backend_not_a_front_door(self):
-        """Both MLX-only branches must include it.
-
-        One reports phys_footprint (RSS is blind to wired GPU memory); the
-        other reads --model from argv instead of printing /v1/models, which on
-        an MLX lane lists the whole HF cache rather than what is loaded. Miss
-        either and the new lane is rendered as if it were the endpoint.
-        """
-        cond = ('[[ "$p" == "$LOCAL_ORCH_PORT" || "$p" == "$LOCAL_SUB_PORT" '
-                '|| "$p" == "$LOCAL_SCHEMATRON_PORT" ]]')
-        self.assertEqual(self.src.count(cond), 2)
+    def test_status_lists_only_the_live_ports(self):
+        body = self._fn("cmd_status")
+        self.assertIn('for p in "$PORT" "$LOCAL_ORCH_PORT" "$SHARE_PORT"; do', body)
+        self.assertNotIn("local-schematron", body)
 
 
 class TestRouteExampleSchematronSplit(unittest.TestCase):
-    """The shipped template pins the local/cloud split, loaded as real YAML.
+    """The shipped template's two extraction lanes, loaded as real YAML.
 
-    A textual assertion cannot see whether the two deployments are actually
-    two lanes, nor whether a fallback quietly bridges them — and a bridge is
-    precisely the failure this design exists to prevent.
+    v1.55.0 moved `schematron` back off-box (the local MLX lane is retired),
+    so both names run OpenRouter schematron-v2-turbo. They stay two separate
+    deployments with no fallback between them or onto any other model.
     """
 
     @classmethod
@@ -792,47 +662,29 @@ class TestRouteExampleSchematronSplit(unittest.TestCase):
         for dep in cls.cfg["model_list"]:
             cls.by_name.setdefault(dep["model_name"], []).append(dep)
 
-    def test_schematron_is_the_local_lane_on_the_loopback_port(self):
+    def test_schematron_is_the_cloud_extractor(self):
         deps = self.by_name["schematron"]
-        self.assertEqual(len(deps), 1, "the local lane takes no fallback hops")
+        self.assertEqual(len(deps), 1, "the lane takes no fallback hops")
         params = deps[0]["litellm_params"]
-        self.assertEqual(params["model"], "openai/pchamart/schematron8B-mlx-8bit")
-        # The backend is ferry's own MLX lane: loopback only, never the LAN.
-        self.assertEqual(params["api_base"], "http://127.0.0.1:8100/v1")
-        self.assertEqual(params["api_key"], "local")
+        self.assertEqual(params["model"],
+                         "openrouter/inference-net/schematron-v2-turbo")
+        self.assertEqual(params["api_key"], "os.environ/OPENROUTER_API_KEY")
         self.assertEqual(params["temperature"], 0)
         self.assertEqual(params["timeout"], 600)
         self.assertIs(deps[0]["model_info"]["public"], True)
-        self.assertEqual(deps[0]["model_info"]["id"], "local-schematron-mlx")
 
-    def test_the_api_base_port_matches_the_lane_ferry_actually_launches(self):
-        """The config can only FRONT a backend; it cannot conjure one.
+    def test_no_deployment_points_at_the_retired_backend(self):
+        with open(self.path) as fh:
+            text = fh.read()
+        self.assertNotIn("127.0.0.1:8100", text)
+        self.assertNotIn("schematron8B", text)
 
-        If these two numbers drift, every extraction call 500s against a port
-        nobody serves — and the config looks perfectly correct while it does.
-        """
-        with open(FERRY) as fh:
-            ferry_src = fh.read()
-        m = re.search(r'LOCAL_SCHEMATRON_PORT="\$\{FERRY_LOCAL_SCHEMATRON_PORT:'
-                      r'-(\d+)\}"', ferry_src)
-        self.assertIsNotNone(m, "ferry declares no LOCAL_SCHEMATRON_PORT")
-        self.assertEqual(
-            self.by_name["schematron"][0]["litellm_params"]["api_base"],
-            "http://127.0.0.1:%s/v1" % m.group(1))
-
-    def test_the_model_string_matches_the_one_mlx_preloads(self):
-        """The string after `openai/` is sent to the backend VERBATIM.
-
-        It must be the exact HuggingFace id mlx_vlm loaded, or the call misses
-        the warm model and triggers a fresh load — or a download.
-        """
-        with open(FERRY) as fh:
-            ferry_src = fh.read()
-        m = re.search(r'LOCAL_MODEL_SCHEMATRON="([^"]+)"', ferry_src)
-        self.assertIsNotNone(m, "ferry declares no LOCAL_MODEL_SCHEMATRON")
-        self.assertEqual(
-            self.by_name["schematron"][0]["litellm_params"]["model"],
-            "openai/%s" % m.group(1))
+    def test_the_two_lanes_have_distinct_ids(self):
+        """model_info.id is unique across model_list; a clash merges lanes."""
+        a = self.by_name["schematron"][0]["model_info"]["id"]
+        b = self.by_name["schematron-cloud"][0]["model_info"]["id"]
+        self.assertEqual(a, "or-schematron-v2-turbo-primary")
+        self.assertNotEqual(a, b)
 
     def test_schematron_cloud_keeps_the_openrouter_deployment(self):
         deps = self.by_name["schematron-cloud"]
@@ -846,14 +698,9 @@ class TestRouteExampleSchematronSplit(unittest.TestCase):
                       "it is a lane you ask for by name, not a hidden hop")
         self.assertEqual(deps[0]["model_info"]["id"], "or-schematron-v2-turbo")
 
-    def test_nothing_falls_back_from_local_to_cloud(self):
-        """The load-bearing assertion of this whole release.
-
-        Two reasons it must hold: a local lane that silently ships the page
-        off-box defeats the point of asking for it, and the two models extract
-        differently — so a schema-pinned consumer must never be swapped from
-        one onto the other mid-flight.
-        """
+    def test_neither_extraction_lane_has_a_fallback(self):
+        """No hidden hop: a schema-pinned consumer must never be swapped onto
+        a different extraction model mid-flight."""
         fallbacks = self.cfg["router_settings"]["fallbacks"]
         entries = {k: v for e in fallbacks for k, v in e.items()}
         self.assertIn("schematron", entries)
@@ -909,7 +756,7 @@ class TestStatusUnguardedFrontDoor(unittest.TestCase):
     def status(self, holder_rc, holder_out=""):
         # Stubs: only :8090 listens; the port-holder helper answers as told.
         script = """
-CLIENT_MODE=0 PORT=8090 LOCAL_ORCH_PORT=0 LOCAL_SUB_PORT=0 LOCAL_SCHEMATRON_PORT=0
+CLIENT_MODE=0 PORT=8090 LOCAL_ORCH_PORT=0
 SHARE_PORT=0 HF_PORT=0 PROXY_PORT=0 RELAY_PORT=0 VNC_PORT=0
 MDNS_NAME=h.local LAN_IP=1.2.3.4 C_RED= C_GREEN= C_YELLOW= C_RESET=
 _ferry_colors() { :; }
@@ -1056,9 +903,7 @@ class TestMasterKeyProbes(unittest.TestCase):
         # a litellm-only route would report every cold load NOT READY forever.
         self.assertIn('_ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/v1/models"',
                       self.src)
-        self.assertIn('_ferry_wait_http "http://127.0.0.1:$LOCAL_SUB_PORT/v1/models"',
-                      self.src)
-        for lane in ("$LOCAL_ORCH_PORT", "$LOCAL_SUB_PORT"):
+        for lane in ("$LOCAL_ORCH_PORT",):
             for m in re.finditer(r'_ferry_wait_http "http://127\.0\.0\.1:' +
                                  re.escape(lane) + r'[^"]*"', self.src):
                 line = self.src[m.start():self.src.find("\n", m.start())]
@@ -1098,7 +943,7 @@ class TestMasterKeyProbes(unittest.TestCase):
 
 
 class TestLocalLanesAreOptIn(unittest.TestCase):
-    """The three local MLX GPU lanes (~42 GB) never start or download unless the
+    """The local MLX GPU lanes (one ~16 GB server) never start or download unless the
     operator opts in: `--with-local` / `-a` / `--stack`, a single-lane flag, or
     FERRY_LOCAL=1. Source-inspection of the generated `ferry`, plus one behavioural
     check of the real `_ferry_local_enabled` predicate."""
@@ -1167,7 +1012,6 @@ class TestLocalLanesAreOptIn(unittest.TestCase):
         head = self._cmd_up_head()
         for flag, mode in (("-l|--local|--local-orch", "local-orch"),
                            ("-s|--sub|--local-sub", "local-sub"),
-                           ("--local-schematron", "local-schematron"),
                            ("-o|--orch", "local-orch"),
                            ("--schematron", "schematron")):
             with self.subTest(flag=flag):
@@ -1191,16 +1035,15 @@ class TestLocalLanesAreOptIn(unittest.TestCase):
         route = m.group(1)
         self.assertNotIn("_ferry_launch_mlx", route)
         self.assertNotIn("_ferry_wait_http", route)
-        # The mlx_vlm.server prerequisite guard is scoped to stack/local-*/schematron.
-        self.assertRegex(body, r'if \[\[ "\$LAUNCH_MODE" == "stack" \|\| "\$LAUNCH_MODE" == local-\* '
-                               r'\|\| "\$LAUNCH_MODE" == "schematron" \]\]; then')
+        # The mlx_vlm.server prerequisite guard is scoped to stack/local-*.
+        self.assertRegex(body, r'if \[\[ "\$LAUNCH_MODE" == "stack" \|\| "\$LAUNCH_MODE" == local-\* \]\]; then')
 
-    def test_the_stack_is_still_the_only_branch_that_launches_the_three_lanes(self):
+    def test_the_stack_launches_exactly_the_one_inkling_server(self):
         body = self._fn("cmd_up")
         stack = re.search(r'if \[\[ "\$LAUNCH_MODE" == "stack" \]\]; then(.*?)\n  elif \[\[ "\$LAUNCH_MODE" == "local-orch"',
                           body, re.S).group(1)
         self.assertEqual(re.findall(r'_ferry_launch_mlx "([\w-]+)"', stack),
-                         ["local-orch", "local-sub", "local-schematron"])
+                         ["local-orch"])
 
     # ---- the -i catalog ---------------------------------------------------
     def test_catalog_fallbacks_never_pick_a_local_lane(self):
@@ -1229,26 +1072,27 @@ class TestLocalLanesAreOptIn(unittest.TestCase):
 
     def test_catalog_menu_choices_for_local_lanes_stay_explicit(self):
         body = self._fn("select_model_from_catalog")
-        for lane in ('"stack"', '"local-orch"', '"local-sub"', '"local-schematron"'):
+        for lane in ('"stack"', '"local-orch"', '"local-sub"'):
             self.assertIn(lane, body)
+        self.assertNotIn('"local-schematron"', body)
 
     # ---- ferry install ----------------------------------------------------
-    def test_install_skips_downloads_and_patch_by_default(self):
+    def test_install_skips_downloads_and_drafter_build_by_default(self):
         body = self._fn("cmd_install")
         self.assertIn("--with-local) with_local=1", body)
         self.assertIn("_ferry_local_enabled && with_local=1", body)
         skip = body.index("if (( IS_MAC && ! with_local )); then")
         dl = body.index('echo ">>> Downloading default local models..."')
-        patch = body.index("_ferry_patch_nemotron_batching\n")
+        build = body.index("_ferry_build_local_drafter\n")
         self.assertLess(skip, dl)
-        self.assertLess(dl, patch)
-        # The download + patch live in the elif arm, after the skip arm.
+        self.assertLess(dl, build)
+        # The download + drafter build live in the elif arm, after the skip arm.
         self.assertRegex(body[skip:dl], r"elif \(\( IS_MAC \)\); then")
         self.assertIn("ferry install --with-local", body[skip:dl])
 
     def test_install_still_installs_mlx_vlm(self):
         body = self._fn("cmd_install")
-        self.assertIn("uv tool install mlx-vlm", body)
+        self.assertIn('uv tool install "mlx-vlm==$MLX_VLM_VERSION"', body)
 
     def test_install_accepts_with_local_through_the_dispatcher(self):
         self.assertIn('install)       cmd_install "$@" ;;', self.src)

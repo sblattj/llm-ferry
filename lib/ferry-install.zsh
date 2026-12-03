@@ -1,68 +1,58 @@
 
 # ----------------- COMMANDS -----------------
 
-# _ferry_patch_nemotron_batching — make the `local-sub` lane actually answer.
+# _ferry_build_local_drafter: build the local lane's DSpark speculative drafter.
 #
-# mlx-vlm's continuous-batching engine (generate/ar.py) passes BOTH `input_ids`
-# and `inputs_embeds` on every request, but the `nemotron_h` backbone requires
-# exactly one and raises `ValueError: Provide exactly one of inputs or
-# inputs_embeds`. Unpatched, EVERY request to the Nemotron lane fails — the lane
-# starts, reports healthy, and 500s on first use.
+# No MLX drafter for Inkling 2 Mini is published, but the base checkpoint ships
+# its MTP head as a separate `mtp.safetensors`, and mlx-vlm (>= 0.8.1) turns
+# that into a standalone drafter with `mlx_vlm.split_mtp`. This fetches ONLY the
+# four files the splitter reads (~1 GB, not the ~50 GB bf16 checkpoint) into a
+# temp dir, splits into $LOCAL_DRAFT_ORCH, and removes the temp dir.
 #
-# The fix is two lines in LanguageModel.__call__: prefer inputs_embeds when it is
-# present. This runs on every `ferry install` because `uv tool install --force`
-# rewrites site-packages and discards the previous patch.
-#
-# Idempotent and fail-soft by design: it no-ops when already patched, no-ops when
-# the upstream shape changes (i.e. when the bug is fixed), and never fails the
-# install — a missing patch costs one lane, a broken install costs all of them.
-_ferry_patch_nemotron_batching() {
-  echo ">>> Patching mlx-vlm nemotron_h for continuous batching (local-sub lane)..."
-  python3 - <<'PYEOF' || echo "    (patch step skipped; local-sub may 500 on every request)"
-import glob, os, sys
-
-CANDIDATES = []
-# The uv-managed tool venv is the path `ferry install` creates.
-CANDIDATES += glob.glob(os.path.expanduser(
-    "~/.local/share/uv/tools/mlx-vlm/lib/python*/site-packages/mlx_vlm/models/nemotron_h/language.py"))
-# Fall back to any importable mlx_vlm (pip/conda installs).
-try:
-    import mlx_vlm  # noqa
-    CANDIDATES.append(os.path.join(os.path.dirname(mlx_vlm.__file__),
-                                   "models", "nemotron_h", "language.py"))
-except Exception:
-    pass
-
-path = next((c for c in CANDIDATES if os.path.exists(c)), None)
-if not path:
-    print("    nemotron_h/language.py not found - nothing to patch.")
-    sys.exit(0)
-
-src = open(path).read()
-ANCHOR = "        out = self.backbone(inputs, cache=cache, inputs_embeds=inputs_embeds)"
-GUARD = "        if inputs_embeds is not None:\n            inputs = None\n"
-
-if GUARD in src:
-    print(f"    Already patched: {path}")
-    sys.exit(0)
-if ANCHOR not in src:
-    # Upstream changed this call site - most likely the bug is fixed. Do not
-    # guess at a new insertion point; leave the file alone.
-    print(f"    Upstream shape changed (anchor absent) - leaving {path} untouched.")
-    sys.exit(0)
-
-patched = src.replace(ANCHOR,
-    "        # Continuous batching (generate/ar.py) always passes BOTH input_ids and\n"
-    "        # inputs_embeds (it runs on embeddings); the backbone requires exactly\n"
-    "        # one, so defer to inputs_embeds whenever it is present.\n"
-    + GUARD + ANCHOR, 1)
-open(path, "w").write(patched)
-print(f"    Patched: {path}")
-PYEOF
+# Idempotent: an existing drafter (model.safetensors + config.json) is kept, so
+# re-running `ferry install` costs nothing. Fail-soft: a failed build leaves the
+# lane serving without a draft (slower, still correct) and never fails the install.
+_ferry_build_local_drafter() {
+  local out="$LOCAL_DRAFT_ORCH" src="$LOCAL_DRAFT_SOURCE"
+  if [[ -z "$out" ]]; then
+    echo ">>> LOCAL_DRAFT_ORCH is empty: the local lane runs without a draft; nothing to build."
+    return 0
+  fi
+  if [[ -f "$out/model.safetensors" && -f "$out/config.json" ]]; then
+    echo ">>> Local drafter already built: $out"
+    return 0
+  fi
+  local py
+  py="$(uv tool dir 2>/dev/null)/mlx-vlm/bin/python"
+  if [[ ! -x "$py" ]]; then
+    echo "    (drafter build skipped: no mlx-vlm tool python at $py; the lane runs without a draft)"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ferry-drafter.XXXXXX")" || return 0
+  echo ">>> Building the local drafter from $src (mtp.safetensors -> $out)..."
+  local -a files=(config.json mtp.safetensors tokenizer.json tokenizer_config.json)
+  local ok=1
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$src" "${files[@]}" --local-dir "$tmp" >/dev/null || ok=0
+  else
+    uv run --with huggingface_hub huggingface-cli download "$src" "${files[@]}" --local-dir "$tmp" >/dev/null || ok=0
+  fi
+  if (( ok )); then
+    mkdir -p "${out:h}"
+    "$py" -m mlx_vlm.split_mtp --model "$tmp" --output "$out" || ok=0
+  fi
+  rm -rf -- "${tmp:?}"
+  if (( ok )); then
+    echo "    Built: $out"
+  else
+    echo "    (drafter build failed; the local lane serves without a draft until 'ferry install --with-local' succeeds)"
+  fi
+  return 0
 }
 
 cmd_install() {
-  # Local models (~42 GB of MLX weights) are OPT-IN: they download only with
+  # Local models (~16 GB of MLX weights + a ~0.6 GB drafter) are OPT-IN: they download only with
   # `ferry install --with-local` or FERRY_LOCAL=1 (env or secrets.env).
   local with_local=0
   _ferry_local_enabled && with_local=1
@@ -90,9 +80,12 @@ cmd_install() {
   fi
 
   # Install mlx-vlm (macOS / Apple Silicon only — this is the local GPU serving path).
+  # Pinned: the local lane's model (inkling2) and its drafter (split_mtp,
+  # --draft-block-size) need >= 0.8.1, and an unpinned install drifts to
+  # whatever shipped last night.
   if (( IS_MAC )); then
-    echo ">>> Installing 'mlx-vlm' via uv..."
-    uv tool install mlx-vlm --with jinja2 --force
+    echo ">>> Installing 'mlx-vlm==$MLX_VLM_VERSION' via uv..."
+    uv tool install "mlx-vlm==$MLX_VLM_VERSION" --with jinja2 --force
   fi
 
   # Install litellm for cloud proxying.
@@ -115,7 +108,7 @@ cmd_install() {
   # Download default local models (macOS only — Linux has no local MLX serving)
   # — and only on an explicit opt-in. mlx-vlm itself (a small tool install,
   # above) stays unconditional so `ferry up --with-local` works the moment the
-  # operator opts in; the ~42 GB of weights and the nemotron patch do not.
+  # operator opts in; the ~16 GB of weights and the drafter build do not.
   if (( IS_MAC && ! with_local )); then
     echo ">>> Skipping local model downloads (local GPU lanes are opt-in)."
     echo "    To fetch them: ferry install --with-local   (or set FERRY_LOCAL=1)"
@@ -131,17 +124,11 @@ cmd_install() {
         uv run huggingface-cli download "$model_id"
       fi
     }
-    echo ">>> Fetching Model 1: Qwen 3.8-27B nvfp4 (the local-orch lane)"
-    download_model "$LOCAL_MODEL"
-    echo ">>> Fetching Model 2: Qwen 3.8-27B MTP speculative drafter, 8-bit (local-orch)"
-    download_model "$LOCAL_DRAFT"
-    echo ">>> Fetching Model 3: NVIDIA Nemotron 3 Nano 30B A3B NVFP4 (the local-sub lane)"
-    download_model "$LOCAL_MODEL_SUB"
-
-    # The local-sub lane is unusable without this patch — see the function's
-    # comment. It MUST run after `uv tool install mlx-vlm --force` above, which
-    # replaces site-packages and therefore discards any previous patch.
-    _ferry_patch_nemotron_batching
+    echo ">>> Fetching the local model: Inkling 2 Mini, MLX 4-bit (local-orch + local-sub)"
+    download_model "$LOCAL_MODEL_ORCH"
+    # The speculative drafter is BUILT, not downloaded; see the function's
+    # comment. It needs the mlx-vlm installed above (split_mtp).
+    _ferry_build_local_drafter
   else
     echo ">>> Linux detected: skipping mlx-vlm and local model downloads."
     echo "    Local GPU serving is macOS / Apple Silicon only. On Linux, serve via"

@@ -176,6 +176,9 @@ class TestModelExtraction(unittest.TestCase):
             ("15:53:00 - LiteLLM:INFO: selected "
              "openai/mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4 for this call",
              "openai/mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4"),
+            ("15:53:00 - LiteLLM:INFO: selected "
+             "openai/lmstudio-community/Inkling-2-Mini-MLX-4bit for this call",
+             "openai/lmstudio-community/Inkling-2-Mini-MLX-4bit"),
         ]
         for line, expected in cases:
             r = S.parse_line(line)

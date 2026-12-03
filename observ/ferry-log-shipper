@@ -136,9 +136,9 @@ REQUESTED_PATTERNS = [
 # Known ferry backend ids (CONTRACT.md route topology), optionally provider-
 # prefixed. CURRENT (2026-09-04): chatgpt/responses/gpt-5.6-sol (heavy driver),
 # openrouter/google/gemini-3.8-flash (flash / super-flash), openrouter/openai/
-# gpt-5.6-luna (the flash-luna / super-flash-luna hops), and the two local GPU
-# ids mlx-community/Qwen3.8-27B-nvfp4 / mlx-community/NVIDIA-Nemotron-3-Nano-
-# 30B-A3B-NVFP4. The glm-/deepseek/k3/kimi alternatives below are RETIRED
+# gpt-5.6-luna (the flash-luna / super-flash-luna hops), and the local GPU
+# id lmstudio-community/Inkling-2-Mini-MLX-4bit (older builds: mlx-community/
+# Qwen3.8-27B-nvfp4 / NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4). The glm-/deepseek/k3/kimi alternatives below are RETIRED
 # vendors (Z.ai GLM, DeepSeek, Kimi K3) — kept only so a log line from an
 # older ferry build (or the test fixtures that model one) still scans; no
 # current deployment can emit them.
@@ -147,7 +147,7 @@ KNOWN_MODEL = re.compile(
     # `k3` is a WHOLE id on its own (the retired 1M-context Kimi deployment) as
     # well as a prefix (`k3-256k`), so the suffix is optional and a trailing
     # boundary keeps the bare form from biting a chunk out of some longer word.
-    r"(?:gemini-[\w.-]+|gpt-[\w.-]+|[Qq]wen[\w.-]*|NVIDIA-Nemotron[\w.-]*"
+    r"(?:gemini-[\w.-]+|gpt-[\w.-]+|[Qq]wen[\w.-]*|NVIDIA-Nemotron[\w.-]*|Inkling[\w.-]*"
     r"|glm-[\w.-]+|deepseek[\w.-]*"
     r"|k3(?:-[\w.-]+)?(?![\w-])"
     r"|kimi[\w.-]*|claude-[\w.-]+))")

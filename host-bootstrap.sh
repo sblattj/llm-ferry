@@ -1,7 +1,7 @@
 #!/bin/zsh
 # host-bootstrap.sh — Bootstraps a new Mac to become a high-performance LAN inference host.
-# Sets up uv, installs mlx-vlm, and prepares the workspace. The ~42 GB of local
-# MLX models are OPT-IN: pass --with-local (or set FERRY_LOCAL=1, in the shell or in
+# Sets up uv, installs mlx-vlm, and prepares the workspace. The ~16 GB local
+# MLX model (and its built drafter) is OPT-IN: pass --with-local (or set FERRY_LOCAL=1, in the shell or in
 # ~/.config/ferry/secrets.env) to download them; otherwise none is fetched.
 
 set -eu
@@ -44,9 +44,11 @@ else
   echo ">>> 'uv' is already installed."
 fi
 
-# 3. Install mlx-vlm tool
-echo ">>> Installing/Updating 'mlx-vlm' tool via uv..."
-uv tool install mlx-vlm --with jinja2 --force
+# 3. Install mlx-vlm tool, pinned: the local lane (Inkling 2 Mini) and its
+# drafter build need >= 0.8.1. Keep in sync with MLX_VLM_VERSION in lib/ferry-core.zsh.
+MLX_VLM_VERSION="0.8.1"
+echo ">>> Installing/Updating 'mlx-vlm==$MLX_VLM_VERSION' tool via uv..."
+uv tool install "mlx-vlm==$MLX_VLM_VERSION" --with jinja2 --force
 
 # 4. Install litellm for cloud proxying
 # Pin litellm to the version the stack is verified against. 1.99.0 restamps the
@@ -71,7 +73,7 @@ if (( ! with_local )); then
 echo ">>> Skipping local model downloads (local GPU lanes are opt-in)."
 echo "    To fetch them: re-run with --with-local, or 'ferry install --with-local' (or set FERRY_LOCAL=1)."
 else
-echo ">>> Downloading default high-performance models (~42GB total)..."
+echo ">>> Downloading the local model (~16GB) and building its drafter..."
 
 download_model() {
   local model_id=$1
@@ -84,46 +86,29 @@ download_model() {
   fi
 }
 
-echo ">>> Fetching Model 1: Qwen 3.8-27B nvfp4 (the local-orch lane)"
-download_model "mlx-community/Qwen3.8-27B-nvfp4"
+# Keep these three in sync with LOCAL_MODEL_ORCH / LOCAL_DRAFT_SOURCE /
+# LOCAL_DRAFT_ORCH in lib/ferry-core.zsh.
+echo ">>> Fetching the local model: Inkling 2 Mini, MLX 4-bit (local-orch + local-sub)"
+download_model "lmstudio-community/Inkling-2-Mini-MLX-4bit"
 
-echo ">>> Fetching Model 2: Qwen 3.8-27B MTP speculative drafter, 8-bit (local-orch)"
-download_model "mlx-community/Qwen3.8-27B-MTP-8bit"
-
-echo ">>> Fetching Model 3: NVIDIA Nemotron 3 Nano 30B A3B NVFP4 (the local-sub lane)"
-download_model "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4"
-
-# mlx-vlm's continuous-batching engine passes BOTH input_ids and inputs_embeds,
-# but the nemotron_h backbone requires exactly one — so WITHOUT this patch every
-# request to the local-sub lane 500s ("Provide exactly one of inputs or
-# inputs_embeds"). Must run after the mlx-vlm install above, which rewrites
-# site-packages. Idempotent; no-ops once upstream fixes the call site.
-# Keep in sync with _ferry_patch_nemotron_batching in lib/ferry-install.zsh.
-echo ">>> Patching mlx-vlm nemotron_h for continuous batching (local-sub lane)..."
-python3 - <<'PYEOF' || echo "    (patch step skipped; local-sub may 500 on every request)"
-import glob, os, sys
-cands = glob.glob(os.path.expanduser(
-    "~/.local/share/uv/tools/mlx-vlm/lib/python*/site-packages/mlx_vlm/models/nemotron_h/language.py"))
-try:
-    import mlx_vlm  # noqa
-    cands.append(os.path.join(os.path.dirname(mlx_vlm.__file__), "models", "nemotron_h", "language.py"))
-except Exception:
-    pass
-path = next((c for c in cands if os.path.exists(c)), None)
-if not path:
-    print("    nemotron_h/language.py not found - nothing to patch."); sys.exit(0)
-src = open(path).read()
-ANCHOR = "        out = self.backbone(inputs, cache=cache, inputs_embeds=inputs_embeds)"
-GUARD = "        if inputs_embeds is not None:\n            inputs = None\n"
-if GUARD in src:
-    print(f"    Already patched: {path}"); sys.exit(0)
-if ANCHOR not in src:
-    print(f"    Upstream shape changed (anchor absent) - leaving {path} untouched."); sys.exit(0)
-open(path, "w").write(src.replace(ANCHOR,
-    "        # Continuous batching always passes BOTH input_ids and inputs_embeds;\n"
-    "        # the backbone requires exactly one, so defer to inputs_embeds.\n" + GUARD + ANCHOR, 1))
-print(f"    Patched: {path}")
-PYEOF
+# The DSpark speculative drafter is BUILT from the base checkpoint's MTP head
+# (mlx_vlm.split_mtp); only the four files the splitter reads are fetched.
+# Keep in sync with _ferry_build_local_drafter in lib/ferry-install.zsh.
+DRAFT_OUT="${XDG_DATA_HOME:-$HOME/.local/share}/llm-ferry/drafters/Inkling-2-Mini-DSpark"
+if [[ -f "$DRAFT_OUT/model.safetensors" && -f "$DRAFT_OUT/config.json" ]]; then
+  echo ">>> Local drafter already built: $DRAFT_OUT"
+else
+  echo ">>> Building the local drafter -> $DRAFT_OUT"
+  draft_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ferry-drafter.XXXXXX")"
+  if hf download thinkingmachines/Inkling-2-Mini config.json mtp.safetensors tokenizer.json tokenizer_config.json --local-dir "$draft_tmp" >/dev/null \
+     && mkdir -p "${DRAFT_OUT:h}" \
+     && "$(uv tool dir)/mlx-vlm/bin/python" -m mlx_vlm.split_mtp --model "$draft_tmp" --output "$DRAFT_OUT"; then
+    echo "    Built: $DRAFT_OUT"
+  else
+    echo "    (drafter build failed; the local lane serves without a draft until 'ferry install --with-local' succeeds)"
+  fi
+  rm -rf -- "${draft_tmp:?}"
+fi
 fi
 
 # 6. Check and recommend VRAM adjustments

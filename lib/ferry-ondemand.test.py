@@ -428,6 +428,25 @@ class TestFerryWiring(unittest.TestCase):
                            env={"PATH": os.environ["PATH"], "FERRY_LOCAL_IDLE_SECS": "60"})
         self.assertEqual(r.stdout.split()[1], "60")
 
+    def test_secrets_env_sets_the_idle_and_start_bounds(self):
+        # README and the v1.56.0 notes say both knobs may go in
+        # ~/.config/ferry/secrets.env; core sources that file, so the bounds
+        # must be resolved after it, not before.
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".config", "ferry"))
+            with open(os.path.join(home, ".config", "ferry", "secrets.env"), "w") as f:
+                f.write("FERRY_LOCAL_IDLE_SECS=42\nFERRY_LOCAL_START_TIMEOUT=77\n")
+            script = 'source "%s" >/dev/null 2>&1; print -r -- "$LOCAL_IDLE_SECS $LOCAL_START_TIMEOUT"' % (
+                os.path.join(ROOT, "lib", "ferry-core.zsh"))
+            r = subprocess.run(["zsh", "-f", "-c", script], capture_output=True, text=True,
+                               env={"PATH": os.environ["PATH"], "HOME": home})
+            self.assertEqual(r.stdout.split(), ["42", "77"], r.stderr)
+            # no secrets file, no env: the defaults
+            os.remove(os.path.join(home, ".config", "ferry", "secrets.env"))
+            r = subprocess.run(["zsh", "-f", "-c", script], capture_output=True, text=True,
+                               env={"PATH": os.environ["PATH"], "HOME": home})
+            self.assertEqual(r.stdout.split(), ["300", "600"], r.stderr)
+
     def test_down_stops_the_supervisor_before_the_backend(self):
         self.assertIn('pkill -f "ferry-local-ondemand-marker"', self.down)
         self.assertLess(self.down.index("ferry-local-ondemand-marker"), self.down.index("pkill -f mlx_vlm.server"))

@@ -245,8 +245,7 @@ LOCAL_ORCH_PORT="8092"    # BOTH `local-orch` and `local-sub` (one Inkling serve
 # separate `local-sub` backend until v1.55.0; it is reused here because it is
 # already reserved (relay) and freed (`ferry down`). Loopback only.
 LOCAL_ORCH_BACKEND_PORT="8093"
-LOCAL_IDLE_SECS="${FERRY_LOCAL_IDLE_SECS:-300}"        # stop the model after 5 min idle
-LOCAL_START_TIMEOUT="${FERRY_LOCAL_START_TIMEOUT:-600}" # a cold load is tens of seconds
+# ($LOCAL_IDLE_SECS and $LOCAL_START_TIMEOUT are set after secrets.env loads, below.)
 # Dedicated door for the schematron extraction lane (`ferry up --schematron`):
 # a scraper workload targets :8094 while the stack keeps :8090, so neither
 # door's restarts can disturb the other. 8094 is the one gap left in the
@@ -463,6 +462,12 @@ NOVNC_DIR="$HOME/.config/ferry/novnc"
 if [[ -f "$HOME/.config/ferry/secrets.env" ]]; then
   source "$HOME/.config/ferry/secrets.env" >/dev/null 2>&1 || true
 fi
+
+# The on-demand local lane's bounds (v1.56.0, #8). Resolved here, after
+# secrets.env, so FERRY_LOCAL_IDLE_SECS / FERRY_LOCAL_START_TIMEOUT work from
+# that file as well as from the shell.
+LOCAL_IDLE_SECS="${FERRY_LOCAL_IDLE_SECS:-300}"        # stop the model after 5 min idle
+LOCAL_START_TIMEOUT="${FERRY_LOCAL_START_TIMEOUT:-600}" # a cold load is tens of seconds
 
 # Banner Help
 #

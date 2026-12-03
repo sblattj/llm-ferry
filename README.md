@@ -201,6 +201,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.55.0: Inkling 2 Mini is the only local model](docs/releases/v1.55.0.md)**: `local-orch` and `local-sub` share one Inkling 2 Mini server with a DSpark drafter (about 56 tok/s, ~16 GB of weights); the Qwen, Nemotron and local Schematron lanes are retired and `schematron` runs off-box. `host-reset.sh` migrates your route config.
 - **[v1.54.0: expose-tmux reconnects after a dropped tunnel](docs/releases/v1.54.0.md)**: after a Wi-Fi change, sleep or relay restart the tunnel comes back by itself (backoff 2 s doubling to 60 s); `--no-reconnect` keeps the old behavior.
 - **[v1.53.1: the relay token stays off the command line](docs/releases/v1.53.1.md)**: `ferry expose --token -` asks for the relay token with no echo, `--token-file` reads it from a file, and the token never reaches a child's argv.
 - **[v1.53.0: a phone reaches a laptop's tmux over ZeroTier](docs/releases/v1.53.0.md)**: `ferry tmux-key` trusts a phone's Blink key on a laptop, `ferry advertise` picks the address phones get, `ferry status` prints the paste-ready Blink line, and `ferry relay --bind` takes a list.

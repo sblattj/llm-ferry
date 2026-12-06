@@ -111,6 +111,18 @@ text-only on purpose: the mlx servers behind it reject image input.
 
 ## opencode takeover scopes
 
+A re-run or `ferry update` keeps agents and permission rules ferry didn't write. Ferry stores no record of its own entries; it recognises them by value, so configs from older versions work the same way:
+
+| In `opencode.json` | What a run does |
+|---|---|
+| `model`, `small_model` | replaced |
+| top-level `permission` | set to `"allow"` when absent, otherwise kept |
+| a ferry-managed agent (`build`, `plan`, `explore`, `light`, `standard`, `compaction`, `title`, `summary`) with a `ferry/...` model or none | model updated, every other key kept. `light` and `standard` also get ferry's description, unless you wrote your own |
+| the same agent with another provider's model | kept whole |
+| `general` | disabled, unless you set `disable` yourself, gave it another provider's model, or gave it a prompt or description with no `ferry/...` model |
+| any other agent | kept whole |
+| `standard` when the host's lane list can't be read | kept if it has a model. `--small-model`, `--super` and `--local` still apply |
+
 The default above assumes the client's opencode is yours to wire. On a laptop that already has its own opencode setup, narrow the scope — the flag goes after `zsh -s --`:
 
 ```bash

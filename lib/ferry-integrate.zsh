@@ -581,13 +581,16 @@ cmd_opencode() {
   # asking for something the catalogue no longer advertises. Which model sits
   # behind a lane is the host's business and is not discoverable from here.
   #
-  # TAKEOVER, not merge. Four keys are ferry's and get replaced outright:
-  #   permission  -> "allow"
+  # Two keys are ferry's and get replaced outright:
   #   model       -> ferry/<driver>
   #   small_model -> ferry/<housekeeper>
+  # Two are shared, and only ferry's part of them is touched (issue #9):
+  #   permission  -> "allow" when the config has none; any existing value stays
   #   agent       -> six built-ins pinned, `general` disabled, and the two
   #                  custom `light`/`standard` subagents declared (see the
-  #                  AGENTS lists below)
+  #                  AGENTS lists below). Other agents stay, and so does every
+  #                  other key on ferry's own agents, permission rules included.
+  #                  wire_agents() says how ferry tells its entries apart.
   # provider.ferry.options.headers is ours too, rewritten every run alongside
   # baseURL/apiKey (see the prov["ferry"] block below) - it carries this
   # machine's identity and a one-shot fleet override, never a real model id.
@@ -1355,6 +1358,7 @@ STANDARD_DESC = "Worker for tasks rated 51-100 of 100 complexity: multi-file imp
 # the ROUTER on overflow, not by a client picking one out of a menu, so they stay
 # out of the config.
 served = []
+served_known = False    # True once the host answered, even with a short list
 try:
     # An authed front door rejects a bare catalogue request, which would read
     # as "host down" and wire the lane pair unchecked — so carry the same
@@ -1364,12 +1368,15 @@ try:
         req.add_header("Authorization", "Bearer %s" % oc_key)
     with urllib.request.urlopen(req, timeout=4) as r:
         served = [m.get("id") for m in json.load(r).get("data", []) if m.get("id")]
+    # An empty list says nothing about which lanes exist, so it is not an answer.
+    served_known = bool(served)
 except Exception as e:
     print(f"    (Could not query {base}/models: {e}; wiring the lane pair unchecked)")
 
 # A modern cloud host exposes `medium`, which carries the `standard` worker.
-# When that capability is absent (or cannot be checked), standard joins light
-# and explore on flash; compaction and housekeeping use super-flash. The GPU
+# When that capability is absent, standard joins light and explore on flash.
+# When it cannot be checked, a `standard` agent that already has a model is left
+# alone (see keep_standard) and only a new one gets flash. Compaction and housekeeping use super-flash. The GPU
 # pair deliberately stays exactly as it was — it has only two lanes, so light,
 # standard and explore all share local-sub.
 if prefer_local:
@@ -1523,6 +1530,85 @@ prev_ferry = prov.get("ferry") if isinstance(prov.get("ferry"), dict) else {}
 prev_models = prev_ferry.get("models") if isinstance(prev_ferry.get("models"), dict) else {}
 prev_options = prev_ferry.get("options") if isinstance(prev_ferry.get("options"), dict) else {}
 
+# --- agent: ferry's own pins are ours, everything else is not (issue #9). ---
+# Ferry keeps no record of what it wrote, so an install from any older version
+# is handled the same way as a new one. It recognises its entries by value, and
+# only on the agent names it manages:
+#   * a `ferry/...` model is ferry's pin, whatever lane it names, so a pin on a
+#     retired lane still updates. A missing model is filled in. A model from any
+#     other provider means the agent is someone else's, and it stays whole.
+#   * `description` is ferry's when it is missing or starts with WORKER_PREFIX,
+#     which every version's text has. Any other text stays.
+#   * every other key stays, `permission` above all.
+#   * an agent ferry once pinned and opencode never had (RETIRED_AGENTS) is
+#     removed when it is still that bare pin. With anything else in it, it is a
+#     real custom agent and stays.
+WORKER_PREFIX = "Worker for tasks rated "
+RETIRED_AGENTS = ("scout",)
+
+def is_ferry_model(value):
+    return isinstance(value, str) and value.startswith("ferry/")
+
+def wire_agents(prev, pins):
+    """`prev` with ferry's entries brought up to date -> (agents, kept names).
+
+    `pins` maps each agent ferry pins to the entry a new config would get.
+    `kept` lists the managed names whose entry belongs to someone else.
+    """
+    agents = dict(prev) if isinstance(prev, dict) else {}
+    kept = []
+    for name, want in pins.items():
+        old = agents.get(name)
+        if not isinstance(old, dict):
+            agents[name] = dict(want)
+            continue
+        desc = old.get("description")
+        own_desc = desc is not None and not (
+            isinstance(desc, str) and desc.startswith(WORKER_PREFIX))
+        if "model" in old and not is_ferry_model(old["model"]):
+            kept.append(name)
+            continue
+        if "model" not in old and "description" in want and own_desc:
+            # Not a ferry pin at all: an agent that happens to share the name.
+            kept.append(name)
+            continue
+        new = dict(old)
+        new["model"] = want["model"]
+        if "description" in want and not own_desc:
+            new["description"] = want["description"]
+        if "mode" in want:
+            new.setdefault("mode", want["mode"])
+        agents[name] = new
+    # Disabled, not deleted: a deleted key lets opencode's built-in `general`
+    # come back on the primary (driver) model.
+    for name in DISABLED_AGENTS:
+        old = agents.get(name)
+        new = dict(old) if isinstance(old, dict) else {}
+        had_pin = is_ferry_model(new.get("model"))
+        if had_pin:
+            del new["model"]        # ferry pinned `general` before disabling it
+        if "disable" not in new:
+            if not had_pin and any(k in new for k in ("model", "prompt", "description")):
+                kept.append(name)   # someone set this agent up to be used
+                continue
+            new["disable"] = True
+        elif new["disable"] is not True:
+            kept.append(name)
+        agents[name] = new
+    for name in RETIRED_AGENTS:
+        old = agents.get(name)
+        if isinstance(old, dict) and set(old) == {"model"} and is_ferry_model(old["model"]):
+            del agents[name]
+    return agents, kept
+
+# The lane list could not be read and nobody asked for a lane by name, so there
+# is no reason to move a `standard` agent that already has one.
+prev_agents = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+keep_standard = []
+if set_default and not (prefer_local or force_small or served_known):
+    keep_standard = [a for a in STANDARD_AGENTS
+                     if isinstance(prev_agents.get(a), dict) and prev_agents[a].get("model")]
+
 # dict.fromkeys: multiple agents can share one lane, and the GPU pair has only
 # two lanes, so declaring one model entry per agent would create duplicates.
 models = {}
@@ -1553,6 +1639,10 @@ for lane in dict.fromkeys(declared_lanes):
 for lane, spec in prev_models.items():
     if lane not in models and isinstance(spec, dict):
         models[lane] = spec
+# A `standard` pin left alone must still name a declared lane.
+for a in keep_standard:
+    if prev_agents[a]["model"] == "ferry/medium" and "medium" not in models:
+        models["medium"] = {"limit": dict(cloud_limit)}
 extra_lanes = [l for l in models if l not in declared_lanes]
 
 # Only baseURL/apiKey/headers are ours; every other options key a user
@@ -1593,9 +1683,11 @@ tui_file = None
 tui_snap = None
 
 if set_default:
-    # --- The takeover. Four keys replaced outright, one appended to. ---
-    cfg["permission"] = "allow"          # schema: PermissionConfig accepts the
-                                         # bare enum "ask" | "allow" | "deny"
+    # --- The takeover: two keys replaced, the shared ones merged. ---
+    # An existing permission is someone's choice (or an earlier run's "allow"),
+    # so it stays. The bare enum "ask" | "allow" | "deny" is valid per schema.
+    if cfg.get("permission") is None:
+        cfg["permission"] = "allow"
     cfg["model"] = f"ferry/{driver}"
     # small_model follows the title/summary HOUSEKEEPER, not the fan-out workers. opencode's own schema
     # describes it as "small model to use for tasks like title generation", which
@@ -1603,21 +1695,16 @@ if set_default:
     # every small task opencode has not got a named agent for to a fan-out lane.
     cfg["small_model"] = f"ferry/{house}"
 
-    # Replaced WHOLESALE, not merged: a stale pin left behind here (a compaction
-    # agent still naming a retired model id, say) is exactly the drift this
-    # command exists to end. Anything custom is recoverable from the snapshot.
-    agent = {a: {"model": f"ferry/{driver}"} for a in DRIVER_AGENTS}
-    # Disabled, not deleted: a deleted key lets opencode's built-in `general`
-    # come back on the primary (driver) model.
-    agent.update({a: {"disable": True} for a in DISABLED_AGENTS})
-    agent.update({a: {"description": LIGHT_DESC, "mode": "subagent",
-                      "model": f"ferry/{light}"} for a in LIGHT_AGENTS})
-    agent.update({a: {"description": STANDARD_DESC, "mode": "subagent",
-                      "model": f"ferry/{standard}"} for a in STANDARD_AGENTS})
-    agent.update({a: {"model": f"ferry/{explore}"} for a in EXPLORE_AGENTS})
-    agent.update({a: {"model": f"ferry/{compaction}"} for a in COMPACTION_AGENTS})
-    agent.update({a: {"model": f"ferry/{house}"} for a in HOUSE_AGENTS})
-    cfg["agent"] = agent
+    pins = {a: {"model": f"ferry/{driver}"} for a in DRIVER_AGENTS}
+    pins.update({a: {"description": LIGHT_DESC, "mode": "subagent",
+                     "model": f"ferry/{light}"} for a in LIGHT_AGENTS})
+    pins.update({a: {"description": STANDARD_DESC, "mode": "subagent",
+                     "model": f"ferry/{standard}"} for a in STANDARD_AGENTS
+                 if a not in keep_standard})
+    pins.update({a: {"model": f"ferry/{explore}"} for a in EXPLORE_AGENTS})
+    pins.update({a: {"model": f"ferry/{compaction}"} for a in COMPACTION_AGENTS})
+    pins.update({a: {"model": f"ferry/{house}"} for a in HOUSE_AGENTS})
+    cfg["agent"], kept_agents = wire_agents(cfg.get("agent"), pins)
 
     # Additive — a plugin list belongs to the user; we only ensure ours is in it.
     # Every earlier spelling of OUR entry is rewritten to the canonical spec (see
@@ -1722,15 +1809,34 @@ elif set_default and user_goal and spec_out and user_goal_is_pinned_pkg(user_goa
         f.write("\n" * 7 + "skill\n")
 
 print(f"    Wired opencode -> {base}")
-print(f"    Provider: ferry   Lanes: {driver} (driver), {light} (light), {standard} (standard), {explore} (explore), {compaction} (compaction), {house} (title/summary)")
+print(f"    Provider: ferry   Lanes: {driver} (driver), {light} (light), {'unchanged' if keep_standard else standard} (standard), {explore} (explore), {compaction} (compaction), {house} (title/summary)")
 if extra_lanes:
     print(f"    Kept in picker: {', '.join(extra_lanes)} (declared in the config, not pinned by ferry)")
 if set_default:
-    print(f"    model={cfg['model']}  small_model={cfg['small_model']}  permission=allow")
-    print(f"    Agents pinned:  {'/'.join(DRIVER_AGENTS)} -> ferry/{driver}")
-    print(f"                    {'/'.join(LIGHT_AGENTS)} -> ferry/{light}; {'/'.join(STANDARD_AGENTS)} -> ferry/{standard}")
-    print(f"                    {'/'.join(EXPLORE_AGENTS)} -> ferry/{explore}; {'/'.join(DISABLED_AGENTS)} -> disabled")
-    print(f"                    {'/'.join(COMPACTION_AGENTS)} -> ferry/{compaction}; {'/'.join(HOUSE_AGENTS)} -> ferry/{house}")
+    perm = cfg["permission"]
+    perm = perm if isinstance(perm, str) else "custom rules"
+    print(f"    model={cfg['model']}  small_model={cfg['small_model']}  permission={perm}"
+          + ("" if perm == "allow" else " (kept)"))
+    # Only what this run wrote: a kept agent must not be reported as pinned.
+    by_lane = {}
+    for a in pins:
+        if a not in kept_agents:
+            by_lane.setdefault(cfg["agent"][a]["model"], []).append(a)
+    label = "Agents pinned:"
+    for lane, names in by_lane.items():
+        print(f"    {label:<15} {'/'.join(names)} -> {lane}")
+        label = ""
+    off = [a for a in DISABLED_AGENTS if a not in kept_agents]
+    if off:
+        print(f"    {label:<15} {'/'.join(off)} -> disabled")
+    if kept_agents:
+        print(f"    Agents kept:    {', '.join(kept_agents)} (not ferry's entry, left as it was)")
+    for a in keep_standard:
+        print(f"    Agents kept:    {a} stays on {prev_agents[a]['model']} (the lane list could not be read)")
+    others = [a for a in cfg["agent"] if a not in pins and a not in DISABLED_AGENTS
+              and a not in keep_standard]
+    if others:
+        print(f"    Other agents:   {', '.join(others)} (untouched)")
     # Report the entry that actually SATISFIES the requirement, not the package
     # we would have added. Printing GOAL_PLUGIN unconditionally claimed an
     # install that never happened whenever a local fork was already present.

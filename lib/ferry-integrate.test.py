@@ -9,12 +9,15 @@ run, which silently ate any agent / permission / mcp block the user had added.
 The takeover it performs is deliberately narrow, and each half of that narrowness
 is a bug someone already hit:
 
-  * FOUR keys are ferry's and get replaced outright — permission, model,
-    small_model, agent. `agent` is replaced WHOLESALE rather than merged,
-    because a stale per-agent pin is exactly the drift this command exists to
-    end: a client carried a `compaction` pin naming a retired vendor model for
-    months after that lane was re-pointed, resolving only through a
-    `hidden: true` back-compat alias that /v1/models does not advertise.
+  * `model` and `small_model` are ferry's and get replaced outright.
+  * Inside `agent`, ferry owns its own pins and nothing else (issue #9). A
+    `ferry/...` model on an agent ferry manages is ferry's, whatever lane it
+    names, so a stale pin still updates: a client carried a `compaction` pin
+    naming a retired vendor model for months after that lane was re-pointed,
+    resolving only through a `hidden: true` back-compat alias that /v1/models
+    does not advertise. Other agents, other keys on ferry's agents (permission
+    rules above all) and models from another provider stay.
+  * `permission` becomes "allow" only when the config has none.
   * EVERY other key is left alone. Nuking a user's mcp/lsp/theme block is the
     regression this file exists to catch.
   * `provider.ferry.models` declares exactly the LANE PAIR, never the served
@@ -205,7 +208,8 @@ class FerryOpencodeCase(unittest.TestCase):
 
 
 class TestTakeoverScope(FerryOpencodeCase):
-    """Exactly four keys are ferry's; everything else is the user's."""
+    """model, small_model and ferry's own agent pins are ferry's; the rest is
+    the user's."""
 
     USER_CONFIG = {
         "$schema": "https://opencode.ai/config.json",
@@ -276,11 +280,22 @@ class TestTakeoverScope(FerryOpencodeCase):
         self.run_ferry()
         self.assertEqual(self.read()["provider"]["ferry"]["name"], "Ferry (127.0.0.1)")
 
-    def test_permission_becomes_the_bare_allow_enum(self):
+    def test_permission_is_the_bare_allow_enum_when_the_config_has_none(self):
         # opencode's schema: PermissionConfig is anyOf[PermissionActionConfig,
         # {read,edit,bash,...}], and PermissionActionConfig is the bare enum.
-        self.run_ferry()
+        os.remove(self.cfg)
+        out = self.run_ferry()
         self.assertEqual(self.read()["permission"], "allow")
+        self.assertIn("permission=allow", out)
+
+    def test_an_existing_permission_stays(self):
+        for value in ({"bash": "ask", "edit": "ask"}, "deny", "ask"):
+            with self.subTest(permission=value):
+                with open(self.cfg, "w") as f:
+                    json.dump({**self.USER_CONFIG, "permission": value}, f)
+                out = self.run_ferry()
+                self.assertEqual(self.read()["permission"], value)
+                self.assertNotIn("permission=allow", out)
 
     def test_model_and_small_model_are_lane_names(self):
         self.run_ferry()
@@ -291,12 +306,14 @@ class TestTakeoverScope(FerryOpencodeCase):
         # the fan-out one.
         self.assertEqual(cfg["small_model"], "ferry/super-flash")
 
-    def test_agent_section_is_replaced_wholesale(self):
+    def test_agents_ferry_did_not_write_stay(self):
         self.run_ferry()
         agent = self.read()["agent"]
-        self.assertEqual(set(agent), BUILTIN_AGENTS | CUSTOM_AGENTS)
-        self.assertNotIn("my-custom-agent", agent, "agent must be replaced, not merged")
-        self.assertNotIn("scout", agent, "scout is not an opencode agent")
+        self.assertEqual(set(agent),
+                         BUILTIN_AGENTS | CUSTOM_AGENTS | {"my-custom-agent"})
+        self.assertEqual(agent["my-custom-agent"],
+                         self.USER_CONFIG["agent"]["my-custom-agent"])
+        self.assertNotIn("scout", agent, "scout is ferry's own old pin")
 
     def test_stale_retired_lane_pin_is_gone(self):
         # The whole point: `compaction -> ferry/retired-vendor-model` resolved only
@@ -350,6 +367,138 @@ class TestTakeoverScope(FerryOpencodeCase):
         self.assertEqual(cfg["model"], self.USER_CONFIG["model"])
         self.assertIn("my-custom-agent", cfg["agent"])
         self.assertIn("ferry", cfg["provider"])   # provider is still wired
+
+
+class TestKeepsWhatFerryDidNotWrite(FerryOpencodeCase):
+    """Issue #9: an update may touch ferry's own agent entries and nothing else.
+
+    There is no record of what ferry wrote, so old installs work the same as new
+    ones: ferry recognises its entries by value, on the agent names it manages.
+    """
+
+    RULES = {"bash": {"*": "allow", "rm *": "deny"}}
+
+    def setUp(self):
+        super().setUp()
+        # A bound-then-closed port: connection refused, deterministically.
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.dead_port = s.getsockname()[1]
+        s.close()
+
+    def wire(self, agent, **extra):
+        with open(self.cfg, "w") as f:
+            json.dump({"agent": agent, **extra}, f)
+
+    def agents_after(self, agent, *args, **kw):
+        self.wire(agent)
+        self.out = self.run_ferry(*args, **kw)
+        return self.read()["agent"]
+
+    def test_rules_added_to_ferrys_agents_survive_and_the_pins_update(self):
+        names = ("build", "plan", "explore", "compaction", "title", "summary",
+                 "light", "standard")
+        agent = self.agents_after(
+            {n: {"model": "ferry/retired-lane", "permission": self.RULES,
+                 "temperature": 0.1} for n in names})
+        for n in names:
+            with self.subTest(agent=n):
+                self.assertEqual(agent[n]["permission"], self.RULES)
+                self.assertEqual(agent[n]["temperature"], 0.1)
+                self.assertIn(agent[n]["model"], {"ferry/heavy", "ferry/medium",
+                                                  "ferry/flash", "ferry/super-flash"})
+        self.assertEqual(agent["light"]["description"], LIGHT_DESC)
+        self.assertEqual(agent["standard"]["mode"], "subagent")
+
+    def test_rules_with_no_model_get_the_pin_added(self):
+        agent = self.agents_after({"build": {"permission": self.RULES},
+                                   "light": {"permission": self.RULES}})
+        self.assertEqual(agent["build"],
+                         {"permission": self.RULES, "model": "ferry/heavy"})
+        self.assertEqual(agent["light"],
+                         {"permission": self.RULES, "description": LIGHT_DESC,
+                          "mode": "subagent", "model": "ferry/flash"})
+
+    def test_a_model_from_another_provider_stays(self):
+        mine = {"plan": {"model": "other/big"},
+                "light": {"model": "other/small", "mode": "primary",
+                          "description": "mine"},
+                "general": {"model": "other/mid"}}
+        agent = self.agents_after(mine)
+        for n, spec in mine.items():
+            self.assertEqual(agent[n], spec)
+        self.assertEqual(agent["build"]["model"], "ferry/heavy")
+        self.assertIn("Agents kept", self.out)
+        self.assertNotIn("build/plan -> ferry/heavy", self.out)
+
+    def test_someone_elses_agent_that_shares_a_ferry_name_stays(self):
+        mine = {"standard": {"description": "house style checker", "prompt": "p"}}
+        self.assertEqual(self.agents_after(mine)["standard"], mine["standard"])
+
+    def test_a_rewritten_description_stays_on_a_ferry_pin(self):
+        agent = self.agents_after({"light": {"model": "ferry/retired-lane",
+                                             "mode": "subagent",
+                                             "description": "my own band"}})
+        self.assertEqual(agent["light"], {"model": "ferry/flash",
+                                          "mode": "subagent",
+                                          "description": "my own band"})
+
+    def test_an_older_ferry_description_updates(self):
+        agent = self.agents_after({"light": {
+            "model": "ferry/flash", "mode": "subagent",
+            "description": "Worker for tasks rated 0-40 of 100 complexity: old text"}})
+        self.assertEqual(agent["light"]["description"], LIGHT_DESC)
+
+    def test_general(self):
+        cases = [
+            ("old ferry pin", {"model": "ferry/flash"}, {"disable": True}),
+            ("old pin plus rules", {"model": "ferry/flash", "permission": self.RULES},
+             {"permission": self.RULES, "disable": True}),
+            ("rules only", {"permission": self.RULES},
+             {"permission": self.RULES, "disable": True}),
+            ("turned back on", {"disable": False}, {"disable": False}),
+            ("own prompt", {"prompt": "p"}, {"prompt": "p"}),
+        ]
+        for label, before, after in cases:
+            with self.subTest(label):
+                self.assertEqual(self.agents_after({"general": before})["general"], after)
+
+    def test_scout_goes_only_when_it_is_ferrys_bare_pin(self):
+        self.assertNotIn("scout", self.agents_after({"scout": {"model": "ferry/flash"}}))
+        mine = {"model": "ferry/flash", "prompt": "look around"}
+        self.assertEqual(self.agents_after({"scout": mine})["scout"], mine)
+
+    def test_unreadable_lane_list_leaves_standard_as_it_is(self):
+        mine = {"description": STANDARD_DESC, "mode": "subagent",
+                "model": "ferry/medium", "permission": self.RULES}
+        agent = self.agents_after({"standard": mine}, port=self.dead_port)
+        self.assertIn("Could not query", self.out)
+        self.assertEqual(agent["standard"], mine)
+        self.assertNotIn("standard -> ferry/flash", self.out)
+        self.assertNotIn("flash (standard)", self.out)
+        self.assertIn("standard stays on ferry/medium", self.out)
+        self.assertIn("medium", self.read()["provider"]["ferry"]["models"],
+                      "a kept pin must still name a declared lane")
+
+    def test_a_readable_list_without_medium_still_moves_standard(self):
+        # The control: the host answered, and it has no medium.
+        old = [lane for lane in CATALOGUE if lane != "medium"]
+        with mock.patch(__name__ + ".CATALOGUE", old):
+            agent = self.agents_after({"standard": {"model": "ferry/medium"}})
+        self.assertEqual(agent["standard"]["model"], "ferry/flash")
+
+    def test_an_explicit_lane_still_applies_when_the_list_is_unreadable(self):
+        agent = self.agents_after({"standard": {"model": "ferry/medium"}},
+                                  "--super", port=self.dead_port)
+        self.assertEqual(agent["standard"]["model"], "ferry/super-flash")
+
+    def test_a_second_run_changes_nothing(self):
+        self.wire({"build": {"permission": self.RULES}, "tool-a": {"prompt": "x"}},
+                  permission={"bash": "ask"})
+        self.run_ferry()
+        first = self.read()
+        self.run_ferry()
+        self.assertEqual(self.read(), first)
 
 
 class TestLaneNamesOnly(FerryOpencodeCase):
@@ -1729,7 +1878,8 @@ class TestSnapshots(FerryOpencodeCase):
         with open(os.path.join(self.dir, snaps[0])) as f:
             self.assertEqual(f.read(), self.JSONC)
         # ...and the JSONC still parsed, so the takeover actually applied
-        self.assertEqual(self.read()["permission"], "allow")
+        self.assertEqual(self.read()["model"], "ferry/heavy")
+        self.assertEqual(self.read()["permission"], {"bash": "ask"})
         self.assertEqual(self.read()["theme"], "tokyonight")
 
     def test_snapshot_is_named_for_its_target(self):
@@ -1821,7 +1971,9 @@ class TestPhantomScoutPin(unittest.TestCase):
                 yield path, f.read()
 
     def test_nothing_pins_a_scout_agent(self):
+        # The one allowed mention is the list of old pins ferry REMOVES.
         for path, text in self._sources():
+            text = text.replace('RETIRED_AGENTS = ("scout",)\n', "")
             self.assertNotIn('"scout"', text,
                              f"{os.path.basename(path)} pins a phantom scout agent")
 

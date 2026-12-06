@@ -491,10 +491,10 @@ echo "    Successfully saved profile: ~/.config/ferry/client.json"
 # OPENCODE_CONFIG at it.
 #
 # ONE WRITER: every one of these files is written by `ferry opencode`, never by
-# this script. That command is a surgical takeover — it replaces exactly
-# permission / model / small_model / agent, appends the goal plugin, leaves
-# every other key alone, and snapshots the previous file to <name>.<UTC>.jsonc
-# before it writes. This script used to json.dump the two profiles from
+# this script. That command replaces model / small_model, updates only its own
+# entries in `agent`, sets permission only when there is none, appends the goal
+# plugin, leaves every other key alone, and snapshots the previous file to
+# <name>.<UTC>.jsonc before it writes. This script used to json.dump the two profiles from
 # scratch instead, which silently ate any agent, permission, mcp or command
 # block the user had added to them on every re-run.
 echo ""

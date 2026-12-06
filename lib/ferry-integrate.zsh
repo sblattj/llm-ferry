@@ -294,12 +294,28 @@ PYEOF
   fi
 }
 
+# _ferry_goal_cache_root: the installed package inside opencode's per-spec cache
+# directory. 1.x installs straight into it. 2.x makes a directory per install,
+# named by a millisecond timestamp, so the newest one is the one in use. Call it
+# AFTER the install: before it, the 2.x directory does not exist yet.
+_ferry_goal_cache_root() {
+  local dir="$1" pkg="$2"
+  local -a stamped
+  stamped=( "$dir"/<->(N/nOn) )
+  (( ${#stamped} )) && dir="${stamped[1]}"
+  print -r -- "$dir/node_modules/$pkg"
+}
+
 # _ferry_preinstall_goal_plugin — install the goal plugin NOW, through the
 # production loader, so a broken spec surfaces at `ferry opencode` time instead
 # of never.
 #
-# `opencode plugin '<spec>' --global` is the ONLY entry point that prints the
-# real install error. Inside a normal opencode start a plugin failure is
+# The install command differs by major version, and each rejects the other's
+# (issue #10): 1.x takes `opencode plugin '<spec>' --global`, 2.x takes
+# `opencode plugin add '<spec>'`. The python block in cmd_opencode picks the form
+# together with the spec, from `opencode --version`.
+#
+# That command is the ONLY entry point that prints the real install error on 1.x. Inside a normal opencode start a plugin failure is
 # published as a Session event and never logged (packages/opencode/src/plugin/
 # index.ts:198-201 -> :139-141, with no-op start/missing reporters at :191-192),
 # the entry is dropped (loader.ts:234) and npm-source plugins are never retried
@@ -321,7 +337,13 @@ PYEOF
 # NEVER fails the caller: the config was written correctly either way, and an
 # offline laptop must not turn a good bootstrap into a red one.
 _ferry_preinstall_goal_plugin() {
-  local spec="$1" ref="$2" pkg="$3"
+  local spec="$1" ref="$2" pkg="$3" cache_dir="$4" form="$5"
+  local -a install_cmd
+  if [[ "$form" == add ]]; then
+    install_cmd=(plugin add "$spec")
+  else
+    install_cmd=(plugin "$spec" --global)
+  fi
   local sandbox log rcfile pid rc=124 waited=0
   sandbox="$(mktemp -d -t ferry-goal-oc)" || return 0
   log="$sandbox/install.log"
@@ -338,7 +360,7 @@ _ferry_preinstall_goal_plugin() {
     export XDG_DATA_HOME="$sandbox/data"
     export XDG_STATE_HOME="$sandbox/state"
     mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
-    opencode plugin "$spec" --global >"$log" 2>&1 || child_rc=$?
+    opencode "${install_cmd[@]}" >"$log" 2>&1 || child_rc=$?
     print -r -- "$child_rc" >"$rcfile"
   ) &
   pid=$!
@@ -359,28 +381,26 @@ _ferry_preinstall_goal_plugin() {
 
   # Verify against the CACHE, not against the exit code: a zero exit with an
   # empty node_modules is the interrupted-install state opencode never heals.
-  python3 - "$spec" "$ref" "$pkg" "$rc" "$log" <<'PYEOF'
+  local root cmd_label="opencode plugin"
+  root="$(_ferry_goal_cache_root "$cache_dir" "$pkg")"
+  [[ "$form" == add ]] && cmd_label="opencode plugin add"
+  python3 - "$root" "$ref" "$pkg" "$rc" "$log" "$cmd_label" <<'PYEOF'
 import json, os, sys
 
-spec, ref, pkg, rc_raw, log = sys.argv[1:6]
+root, ref, pkg, rc_raw, log, cmd = sys.argv[1:7]
 try:
     rc = int(rc_raw)
 except ValueError:
     rc = 1
 
-base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-# Same formula opencode uses: path.join(cache, "packages", <raw spec>), with the
-# spec's slashes acting as path separators and "//" collapsed by the join.
-directory = os.path.normpath(os.path.join(base, "opencode", "packages", spec))
-root = os.path.join(directory, "node_modules", pkg)
 manifest = os.path.join(root, "package.json")
 want = ref[1:] if ref.startswith("v") else ref
 
 problems, version = [], None
 if rc == 124:
-    problems.append("`opencode plugin` did not finish within 120s")
+    problems.append(f"`{cmd}` did not finish within 120s")
 elif rc != 0:
-    problems.append(f"`opencode plugin` exited {rc}")
+    problems.append(f"`{cmd}` exited {rc}")
 if os.path.exists(manifest):
     try:
         version = json.load(open(manifest)).get("version")
@@ -599,7 +619,8 @@ cmd_opencode() {
   # own installer, a dev checkout, a private fork) wins outright - the file then
   # gets NO remote spec, and any remote goal spec already in it is removed and
   # its cache purged; in tui.json ferry's managed-copy entry goes too, and the
-  # pre-install and TUI-copy refresh are skipped. The spec is
+  # pre-install and TUI-copy refresh are skipped. On
+  # OpenCode 2 the spec is `<pkg>@<version>` (see GOAL_PLUGIN_NPM). On 1.x it is
   # the NAME-PREFIXED TARBALL form
   # `opencode-goal-pro-max-complete-plugin@https://github.com/.../vX.Y.Z.tar.gz`, because on
   # opencode 1.18.29 a bare `github:` spec installs to disk and is then silently
@@ -709,7 +730,7 @@ cmd_opencode() {
   local oc_specfile; oc_specfile="$(mktemp -t ferry-goal-spec)"
 
   python3 - "$oc_host" "$oc_port" "$oc_config" "$force_model" "$force_small" "$set_default" "$prefer_local" "$force_write" "$keep_snaps" "$force_house" "$oc_key" "$CLIENT_NAME" "$keep_cache" "$tui_mode" "$tui_path" "$oc_specfile" "$do_install" <<'PYEOF'
-import datetime, json, os, pathlib, re, sys, shutil, urllib.parse, urllib.request
+import datetime, json, os, pathlib, re, subprocess, sys, shutil, tempfile, urllib.parse, urllib.request
 
 host, port, cfg_path, force_model, force_small = sys.argv[1:6]
 set_default  = sys.argv[6] == "1"
@@ -761,7 +782,7 @@ TUI_SCHEMA = "https://opencode.ai/tui.json"
 #      1, and the install dies with "git dep preparation failed". The plugin has
 #      declared `build` + `prepack` since v0.9.1, so every git form is poisoned.
 #
-# The one form that installs AND loads is NAME-PREFIXED + REMOTE TARBALL. The
+# On 1.x the one form that installs AND loads is NAME-PREFIXED + REMOTE TARBALL. The
 # `name@` prefix gives npa a real name, which fixes both the entrypoint
 # resolution and the cache short-circuit (defect 1); a remote tarball is fetched
 # by pacote's RemoteFetcher, which never enters the git prepare path at all, so
@@ -772,8 +793,7 @@ TUI_SCHEMA = "https://opencode.ai/tui.json"
 # THE PLUGIN MOVED. Through v0.11.0 it lived at sblattj/OpenCode-goal-plugin
 # (npm name `opencode-goal-plugin`); that repo is gone - the API and the
 # tarball URL both 404 - and the plugin continues, renamed, as
-# sblattj/opencode-goal-pro-max-complete-plugin (npm name below; it is NOT on
-# the npm registry, so the tarball form is still the only one). Every config
+# sblattj/opencode-goal-pro-max-complete-plugin (npm name below). Every config
 # ferry v1.43.0 or earlier wrote therefore names a spec that can no longer
 # install. The old spellings stay RECOGNISED (LEGACY_GOAL_PLUGINS,
 # LEGACY_GOAL_PLUGIN_BASES, GOAL_REPO_MARKERS, GOAL_PLUGIN_DIRS) so they get
@@ -796,7 +816,42 @@ GOAL_PLUGIN_URL = (f"https://github.com/{GOAL_PLUGIN_REPO}"
                    f"/archive/refs/tags/{GOAL_PLUGIN_REF}.tar.gz")
 # Current spec, spelled out for grep:
 # opencode-goal-pro-max-complete-plugin@https://github.com/sblattj/opencode-goal-pro-max-complete-plugin/archive/refs/tags/v1.5.3.tar.gz
-GOAL_PLUGIN = f"{GOAL_PLUGIN_PKG}@{GOAL_PLUGIN_URL}"
+GOAL_PLUGIN_TARBALL = f"{GOAL_PLUGIN_PKG}@{GOAL_PLUGIN_URL}"
+# OpenCode 2 gets the registry spelling of the same pin. `opencode plugin add`
+# takes "an npm registry package or Git package specifier" and refuses the
+# tarball, so this is the only form that can be pre-installed there (checked on
+# 2.2.5). 1.x keeps the tarball: both majors honour npm's min-release-age for a
+# registry package, and a new plugin pin would be held back by it.
+GOAL_PLUGIN_NPM = f"{GOAL_PLUGIN_PKG}@{GOAL_PLUGIN_REF.lstrip('v')}"
+
+
+def opencode_major():
+    """Major version of the opencode on PATH, or None when it can't be told.
+
+    Asked for, never found out by trying an install form. `--version` creates
+    opencode's own directories, so it runs against throwaway ones.
+    """
+    if not shutil.which("opencode"):
+        return None
+    tmp = tempfile.mkdtemp(prefix="ferry-oc-version-")
+    env = dict(os.environ)
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = os.path.join(tmp, kind.lower())
+    try:
+        out = subprocess.run(["opencode", "--version"], env=env, timeout=20,
+                             stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, errors="replace").stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    m = re.search(r"(?:^|[\sv])(\d+)\.\d+\.\d+", out)      # "1.19.0", "opencode v2.2.5"
+    return int(m.group(1)) if m else None
+
+
+# An unknown version gets the 1.x spelling, which 2.x still loads from a config.
+OPENCODE_2 = set_default and (opencode_major() or 1) >= 2
+GOAL_PLUGIN = GOAL_PLUGIN_NPM if OPENCODE_2 else GOAL_PLUGIN_TARBALL
 # Kept for MATCHING configs written by older ferries; never written any more.
 GOAL_PLUGIN_BASE = f"github:{GOAL_PLUGIN_REPO}"
 # The `github:` base every ferry before the rename derived from the OLD repo.
@@ -1148,8 +1203,12 @@ def ensure_goal_plugin(plugins, want=None):
     return deduped, goal_entry, migrated_from
 
 
-def load_jsonc(path, label):
-    """Read a JSON/JSONC config, tolerating comments and trailing commas."""
+def load_jsonc(path, label, rewrite=True):
+    """Read a JSON/JSONC config, tolerating comments and trailing commas.
+
+    `rewrite` is False for a file ferry only looks at: nothing is replaced or
+    snapshotted then, so the warning below would be untrue.
+    """
     if not os.path.exists(path):
         return {}
     raw = open(path).read()
@@ -1162,6 +1221,8 @@ def load_jsonc(path, label):
         try:
             return json.loads(stripped)
         except json.JSONDecodeError as e:
+            if not rewrite:
+                return {}
             print(f"    WARNING: {label} is unparseable ({e}); starting from a fresh one.")
             print("    The original is preserved verbatim in the snapshot below.")
             return {}
@@ -1793,14 +1854,17 @@ if set_default and not keep_cache:
 # empty spec file skips both, plus the goal skill.
 # Lines 4-7 are for _ferry_sync_goal_tui_copy, which runs after the install and
 # needs to know which tui.json was written (empty when none was), where the
-# managed copy lives, which cache directory to copy FROM, and whether that
-# managed path is usable at all.
+# managed copy lives, opencode's cache directory for the spec, and whether that
+# managed path is usable at all. Line 9 is the install form (add | global).
 if set_default and goal_entry == GOAL_PLUGIN and spec_out:
-    goal_cache_root = os.path.join(cache_dir_for(GOAL_PLUGIN), "node_modules", GOAL_PLUGIN_PKG)
+    # 2.x keeps its packages under npm/, see _ferry_goal_cache_root.
+    goal_cache_dir = (os.path.join(os.path.dirname(cache_packages_root()), "npm", GOAL_PLUGIN)
+                      if OPENCODE_2 else cache_dir_for(GOAL_PLUGIN))
     with open(spec_out, "w") as f:
         f.write(f"{GOAL_PLUGIN}\n{GOAL_PLUGIN_REF}\n{GOAL_PLUGIN_PKG}\n"
-                f"{tui_file or ''}\n{goal_tui_dir()}\n{goal_cache_root}\n"
-                f"{'1' if tui_dir_unusable() else '0'}\n")
+                f"{tui_file or ''}\n{goal_tui_dir()}\n{goal_cache_dir}\n"
+                f"{'1' if tui_dir_unusable() else '0'}\n"
+                f"\n{'add' if OPENCODE_2 else 'global'}\n")
 elif set_default and user_goal and spec_out and user_goal_is_pinned_pkg(user_goal):
     # The user's local install IS the pinned package (the pro-max installer's
     # copy), so the doctrine still applies: line 8 asks for the skill alone,
@@ -1867,11 +1931,33 @@ if set_default:
         print("             path at the first colon, so opencode's TUI loader cannot load a")
         print("             plugin from there; tui.json keeps the spec and the sidebar half")
         print("             will not appear. Set XDG_DATA_HOME to a path without ':' or '#'.")
-    elif copy_in_play and tui_state and (tui_state["spec"] != GOAL_PLUGIN
+    elif copy_in_play and tui_state and (pkg_name(tui_state["spec"]) != GOAL_PLUGIN_PKG
                                      or tui_state["version"] != GOAL_PLUGIN_REF.lstrip("v")):
         stale = f"    TUI plugin: copy holds {tui_state['version']}, expected {GOAL_PLUGIN_REF.lstrip('v')}"
         print(stale + ("; refreshed after the install below" if do_install
                        else "; rerun without --no-install"))
+    # OpenCode 2 keeps terminal plugins in cli.json. It copies tui.json into it
+    # once, on the first start without a cli.json, and never reads it again.
+    cli_file = os.path.join(os.path.dirname(tui_file), "cli.json") if tui_file else ""
+    if OPENCODE_2 and not user_goal and os.path.exists(cli_file):
+        cli_cfg = load_jsonc(cli_file, cli_file, rewrite=False)
+        cli_plugins = cli_cfg.get("plugins") if isinstance(cli_cfg, dict) else None
+        cli_goal = [p for p in (cli_plugins if isinstance(cli_plugins, list) else [])
+                    if is_goal_plugin(p)]
+        # A tarball entry is cached under a path with a colon in it, where the
+        # panel's "solid-js" import fails. Ferry <= v1.56.1 left one in tui.json.
+        cli_dead = [p[0] if isinstance(p, list) else p for p in cli_goal
+                    if not is_managed_tui_entry(p) and not is_user_goal_path(p)]
+        cli_dead = [p for p in cli_dead if ":" in p]
+        if len(cli_dead) == len(cli_goal):
+            print(f"    NOTE: OpenCode 2 reads terminal plugins from {cli_file}.")
+            if cli_dead:
+                print("          Its goal plugin entry is a URL form, so the sidebar panel will not load.")
+                print(f'          Replace "{cli_dead[0]}"')
+                print(f'          with "{goal_tui_spec()}" there. /goal itself is not affected.')
+            else:
+                print("          It doesn't list the goal plugin, so the sidebar panel will not load.")
+                print(f'          Add "{goal_tui_spec()}" to "plugins" there. /goal itself is not affected.')
     for d in purged:
         print(f"    Cache purged:   {d}")
 else:
@@ -1891,16 +1977,17 @@ PYEOF
   # _ferry_preinstall_goal_plugin). Doing it here is what turns "the config
   # looks right" into "the plugin is on disk and loadable".
   local goal_spec="" goal_ref="" goal_pkg=""
-  local goal_tui_file="" goal_tui_dir="" goal_cache_root="" goal_tui_bad="0" goal_skill_only=""
+  local goal_tui_file="" goal_tui_dir="" goal_cache_dir="" goal_tui_bad="0" goal_skill_only="" goal_form=""
   if [[ -s "$oc_specfile" ]]; then
     goal_spec="$(sed -n 1p "$oc_specfile")"
     goal_ref="$(sed -n 2p "$oc_specfile")"
     goal_pkg="$(sed -n 3p "$oc_specfile")"
     goal_tui_file="$(sed -n 4p "$oc_specfile")"
     goal_tui_dir="$(sed -n 5p "$oc_specfile")"
-    goal_cache_root="$(sed -n 6p "$oc_specfile")"
+    goal_cache_dir="$(sed -n 6p "$oc_specfile")"
     goal_tui_bad="$(sed -n 7p "$oc_specfile")"
     goal_skill_only="$(sed -n 8p "$oc_specfile")"
+    goal_form="$(sed -n 9p "$oc_specfile")"
   fi
   rm -f "$oc_specfile"
 
@@ -1917,7 +2004,8 @@ PYEOF
 
   if (( do_install )) && [[ -n "$goal_spec" ]]; then
     if command -v opencode >/dev/null 2>&1; then
-      _ferry_preinstall_goal_plugin "$goal_spec" "$goal_ref" "$goal_pkg"
+      _ferry_preinstall_goal_plugin "$goal_spec" "$goal_ref" "$goal_pkg" \
+        "$goal_cache_dir" "$goal_form"
       # Runs after the pre-install whether or not it warned: the sync re-checks
       # the cache for itself, and the TUI half is worthless until the copy
       # exists. It is what turns the bootstrap spec in tui.json into a file://
@@ -1926,7 +2014,8 @@ PYEOF
       # block above has already reported that, and the copy would be useless.
       if [[ "$goal_tui_bad" != "1" ]]; then
         _ferry_sync_goal_tui_copy "$goal_spec" "$goal_ref" "$goal_pkg" \
-          "$goal_tui_file" "$goal_tui_dir" "$goal_cache_root"
+          "$goal_tui_file" "$goal_tui_dir" \
+          "$(_ferry_goal_cache_root "$goal_cache_dir" "$goal_pkg")"
       fi
     else
       echo "    Plugin:  opencode is not on PATH; skipping the pre-install."

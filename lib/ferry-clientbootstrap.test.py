@@ -1165,6 +1165,7 @@ class ClientCleanupGoalPluginTest(ClientHarness):
         self.write_oc({"plugin": [
             "opencode-goal-plugin",
             OLD_GOAL_SPEC,
+            f"{GOAL_PKG}@{GOAL_REF.lstrip('v')}",      # what OpenCode 2 gets
             "github:sblattj/opencode-goal-pro-max-complete-plugin#v1.0.0",
             "@prevalentware/opencode-goal-plugin",
             "github:sblattj/OpenCode-goal-plugin#v0.9.1",

@@ -163,6 +163,14 @@ class FerryOpencodeCase(unittest.TestCase):
         os.makedirs(self.xdg_cache, exist_ok=True)
         os.makedirs(self.xdg_data, exist_ok=True)
         os.makedirs(self.home, exist_ok=True)
+        # The plugin spec depends on the installed opencode's major version
+        # (issue #10), so the one on the author's PATH must not decide it.
+        self.oc1bin = os.path.join(self.dir, "oc1bin")
+        os.makedirs(self.oc1bin, exist_ok=True)
+        oc1 = os.path.join(self.oc1bin, "opencode")
+        with open(oc1, "w") as f:
+            f.write("#!/bin/sh\necho 1.19.0\n")
+        os.chmod(oc1, 0o755)
 
     def packages_root(self):
         return os.path.join(self.xdg_cache, "opencode", "packages")
@@ -191,6 +199,7 @@ class FerryOpencodeCase(unittest.TestCase):
         env["XDG_CACHE_HOME"] = cache or self.xdg_cache
         env["XDG_DATA_HOME"] = xdg_data or self.xdg_data
         env["HOME"] = home if home is not None else self.home
+        env["PATH"] = self.oc1bin + os.pathsep + env.get("PATH", "")
         if env_extra:
             env.update(env_extra)
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
@@ -1396,7 +1405,20 @@ class TestGoalPluginCacheHygiene(FerryOpencodeCase):
 STUB_OPENCODE = '''#!/usr/bin/env python3
 import json, os, sys
 
-spec = sys.argv[2] if len(sys.argv) > 2 else ""
+# Each major version rejects the other one's install command, as the real
+# 1.19.0 and 2.2.5 do.
+oc_version = os.environ.get("FERRY_TEST_STUB_OC_VERSION", "1.19.0")
+v2 = oc_version.startswith("2")
+if sys.argv[1:] == ["--version"]:
+    with open(os.environ["FERRY_TEST_RECORD"] + ".version", "w") as f:
+        json.dump({k: v for k, v in os.environ.items() if k.startswith("XDG_")}, f)
+    print("opencode v" + oc_version if v2 else oc_version)
+    sys.exit(0)
+
+args = [a for a in sys.argv[2:] if a != "--global"]
+if v2 and args[:1] == ["add"]:
+    args = args[1:]
+spec = args[0] if args else ""
 with open(os.environ["FERRY_TEST_RECORD"], "w") as f:
     json.dump({
         "argv": sys.argv[1:],
@@ -1414,6 +1436,16 @@ if os.environ.get("FERRY_TEST_STUB_FAIL") == "1":
     print("git dep preparation failed")
     sys.exit(1)
 
+if v2 and (sys.argv[2:3] != ["add"] or "--global" in sys.argv):
+    print("Unrecognized flag: --global in command opencode plugin")
+    sys.exit(1)
+if v2 and "://" in spec:
+    print("Package must be an npm registry package or Git package specifier")
+    sys.exit(1)
+if not v2 and "--global" not in sys.argv:
+    print("this stub only takes the 1.x form")
+    sys.exit(1)
+
 # The package lands under node_modules/<the spec's NAME half>, exactly as the
 # real install does for a name-prefixed tarball spec.
 pkg = spec.split("@", 1)[0]
@@ -1421,6 +1453,9 @@ root = os.path.join(
     os.path.normpath(os.path.join(os.environ["XDG_CACHE_HOME"], "opencode",
                                   "packages", spec)),
     "node_modules", pkg)
+if v2:
+    root = os.path.join(os.environ["XDG_CACHE_HOME"], "opencode", "npm", spec,
+                        "1796598525053", "node_modules", pkg)
 os.makedirs(os.path.join(root, "dist"), exist_ok=True)
 with open(os.path.join(root, "package.json"), "w") as f:
     json.dump({"name": pkg,
@@ -1454,7 +1489,8 @@ class GoalPluginStubCase(FerryOpencodeCase):
         os.chmod(self.stub, 0o755)
         self.record = os.path.join(self.dir, "stub-record.json")
 
-    def run_install(self, *extra, fail=False, version=None, no_tui=False, **kw):
+    def run_install(self, *extra, fail=False, version=None, no_tui=False,
+                    opencode=None, **kw):
         env = {
             "PATH": self.bin + os.pathsep + os.environ.get("PATH", ""),
             "FERRY_TEST_RECORD": self.record,
@@ -1469,6 +1505,8 @@ class GoalPluginStubCase(FerryOpencodeCase):
             env["FERRY_TEST_STUB_VERSION"] = version
         if no_tui:
             env["FERRY_TEST_STUB_NO_TUI"] = "1"
+        if opencode:
+            env["FERRY_TEST_STUB_OC_VERSION"] = opencode
         return self.run_ferry(*extra, install=True, env_extra=env, **kw)
 
     def recorded(self):
@@ -1548,6 +1586,132 @@ class TestGoalPluginPreInstall(GoalPluginStubCase):
             json.dump({"plugin": [fork]}, f)
         self.run_install()
         self.assertFalse(os.path.exists(self.record))
+
+
+class TestGoalPluginOpenCode2(GoalPluginStubCase):
+    """OpenCode 2 installs plugins with a different command (issue #10).
+
+    2.2.5 rejects `opencode plugin <spec> --global`. Its form is `opencode
+    plugin add <package>`, which takes a registry or Git package and refuses the
+    tarball spec 1.x gets. It also caches elsewhere:
+    <cache>/opencode/npm/<spec>/<timestamp>/node_modules/<pkg>.
+    """
+
+    NPM = "opencode-goal-pro-max-complete-plugin@1.5.3"
+    V2 = "2.2.5"
+
+    def setUp(self):
+        super().setUp()
+        self.oc_dir = os.path.join(self.xdg_config, "opencode")
+        self.global_cfg = os.path.join(self.oc_dir, "opencode.json")
+        self.copy = os.path.join(self.xdg_data, "ferry", "opencode-goal-plugin")
+
+    def install2(self, **kw):
+        kw.setdefault("config", self.global_cfg)
+        return self.run_install(opencode=self.V2, **kw)
+
+    def plugins(self, name="opencode.json"):
+        with open(os.path.join(self.oc_dir, name)) as f:
+            return json.load(f)["plugin"]
+
+    def seed_cache(self, stamp, version):
+        root = os.path.join(self.xdg_cache, "opencode", "npm", self.NPM, stamp,
+                            "node_modules", "opencode-goal-pro-max-complete-plugin")
+        os.makedirs(os.path.join(root, "dist"))
+        with open(os.path.join(root, "package.json"), "w") as f:
+            json.dump({"version": version}, f)
+        for half in ("goal-plugin.js", "goal-tui.js"):
+            open(os.path.join(root, "dist", half), "w").close()
+
+    def test_it_uses_plugin_add_with_the_registry_spec(self):
+        out = self.install2()
+        self.assertEqual(self.recorded()["argv"], ["plugin", "add", self.NPM])
+        self.assertIn("installed opencode-goal-pro-max-complete-plugin 1.5.3", out)
+        self.assertNotIn("WARNING", out)
+        self.assertEqual(self.plugins(), [self.NPM])
+
+    def test_version_1_keeps_the_global_form_and_the_tarball(self):
+        self.run_install(config=self.global_cfg, opencode="1.19.0")
+        self.assertEqual(self.recorded()["argv"], ["plugin", self.PLUGIN, "--global"])
+        self.assertEqual(self.plugins(), [self.PLUGIN])
+
+    def test_the_tui_copy_is_made_from_the_2x_cache(self):
+        self.install2()
+        self.assertEqual(self.plugins("tui.json"), ["file://" + self.copy])
+        self.assertTrue(os.path.exists(os.path.join(self.copy, "dist", "goal-tui.js")))
+
+    def test_the_newest_cached_install_is_the_one_checked(self):
+        """Timestamps compare as numbers: "999" sorts last as text."""
+        self.seed_cache("999", "0.9.0")
+        self.seed_cache("1700000000000", "0.9.1")
+        out = self.install2()
+        self.assertNotIn("WARNING", out)
+        with open(os.path.join(self.copy, "package.json")) as f:
+            self.assertEqual(json.load(f)["version"], "1.5.3")
+
+    def test_upgrading_opencode_moves_the_entry_and_downgrading_moves_it_back(self):
+        self.run_install(config=self.global_cfg)
+        self.assertEqual(self.plugins(), [self.PLUGIN])
+        out = self.install2()
+        self.assertEqual(self.plugins(), [self.NPM])
+        self.assertNotIn("copy holds", out)      # same version, nothing stale
+        self.run_install(config=self.global_cfg)
+        self.assertEqual(self.plugins(), [self.PLUGIN])
+
+    def test_a_failing_install_warns_and_still_exits_zero(self):
+        out = self.install2(fail=True)
+        self.assertIn("WARNING: the goal plugin is NOT installed", out)
+        self.assertIn("`opencode plugin add` exited 1", out)
+        self.assertEqual(self.plugins(), [self.NPM])
+
+    def test_the_version_check_does_not_touch_the_real_dirs(self):
+        """`opencode --version` creates its config, data, state and cache dirs."""
+        self.install2()
+        with open(self.record + ".version") as f:
+            xdg = json.load(f)
+        for key in ("CONFIG", "DATA", "STATE", "CACHE"):
+            self.assertIn("XDG_%s_HOME" % key, xdg)
+            self.assertNotIn(self.dir, xdg["XDG_%s_HOME" % key])
+
+    def test_an_unreadable_version_falls_back_to_the_1x_form(self):
+        self.run_install(config=self.global_cfg, opencode="unknown")
+        self.assertEqual(self.recorded()["argv"], ["plugin", self.PLUGIN, "--global"])
+
+    # OpenCode 2 reads cli.json, and copies tui.json into it only when there is
+    # no cli.json yet. After that a tui.json entry is never seen.
+    def write_cli(self, plugins):
+        os.makedirs(self.oc_dir, exist_ok=True)
+        with open(os.path.join(self.oc_dir, "cli.json"), "w") as f:
+            json.dump({"plugins": plugins}, f)
+
+    def test_an_existing_cli_json_without_the_plugin_is_reported(self):
+        self.write_cli(["other"])
+        out = self.install2()
+        self.assertIn("sidebar panel will not load", out)
+        self.assertIn("file://" + self.copy, out)
+        with open(os.path.join(self.oc_dir, "cli.json")) as f:
+            self.assertEqual(json.load(f), {"plugins": ["other"]})
+
+    def test_a_tarball_entry_in_cli_json_is_reported_as_one_to_replace(self):
+        # Ferry up to v1.56.1 left the tarball in tui.json when the 2.x install
+        # failed, and OpenCode copied it into cli.json. The panel can't load from
+        # there ("Cannot find package 'solid-js'", seen on 2.2.5).
+        tarball = f"opencode-goal-pro-max-complete-plugin@{TestGoalPlugin.TARBALL}"
+        self.write_cli(["other", tarball])
+        out = self.install2()
+        self.assertIn("sidebar panel will not load", out)
+        self.assertIn(f'Replace "{tarball}"', out)
+        self.assertIn("file://" + self.copy, out)
+        with open(os.path.join(self.oc_dir, "cli.json")) as f:
+            self.assertEqual(json.load(f), {"plugins": ["other", tarball]})
+
+    def test_no_cli_json_note_when_there_is_nothing_to_fix(self):
+        self.assertNotIn("sidebar panel will not load", self.install2())
+        self.write_cli(["file://" + self.copy])
+        self.assertNotIn("sidebar panel will not load", self.install2())
+        self.write_cli([])
+        self.assertNotIn("sidebar panel will not load",
+                         self.run_install(config=self.global_cfg))
 
 
 class TestGoalPluginTuiCopy(GoalPluginStubCase):
@@ -2376,6 +2540,23 @@ class TestGoalPluginPinResolves(unittest.TestCase):
         except (urllib.error.URLError, OSError) as e:
             self.skipTest(f"network unavailable: {e}")
         self.assertEqual(status, 200, url)
+
+    def test_the_pinned_version_is_on_the_npm_registry(self):
+        """OpenCode 2 gets `<pkg>@<version>`, so the same pin has to exist there."""
+        import urllib.error
+        import urllib.request
+        with open(os.path.join(REPO, "lib", "ferry-integrate.zsh")) as f:
+            src = f.read()
+        pkg = re.search(r'^GOAL_PLUGIN_PKG = "([^"]+)"', src, re.M).group(1)
+        ref = re.search(r'^GOAL_PLUGIN_REF = "v([^"]+)"', src, re.M).group(1)
+        url = f"https://registry.npmjs.org/{pkg}/{ref}"
+        try:
+            with urllib.request.urlopen(url, timeout=15) as r:
+                self.assertEqual(json.load(r)["version"], ref)
+        except urllib.error.HTTPError as e:
+            self.fail(f"{url} -> HTTP {e.code}: publish the pinned version to npm")
+        except (urllib.error.URLError, OSError) as e:
+            self.skipTest(f"network unavailable: {e}")
 
 
 if __name__ == "__main__":

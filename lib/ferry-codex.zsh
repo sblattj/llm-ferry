@@ -20,7 +20,7 @@
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry codex --host ...` rewrites them; that is the whole point of
-# the marker strip below.
+# replacing the marked block below.
 
 FERRY_CX_MARK_START="# >>> ferry codex profiles >>>"
 FERRY_CX_MARK_END="# <<< ferry codex profiles <<<"
@@ -127,43 +127,10 @@ _ferry_install_codex_wrappers() {
   # a litellm master_key is unchanged. Anything else is baked in verbatim.
   [[ -z "$cx_key" ]] && cx_key="local"
   local rc="$HOME/.zshrc"
-  touch "$rc"
 
   # The wrappers reference this file; write it first so a wrapper never points
   # at nothing. A failure only costs subagent model names, so warn, don't abort.
   _ferry_write_codex_catalog || echo "    WARNING: could not write ~/.config/ferry/codex-catalog.json" >&2
-
-  # Strip the canonical block, then re-add (same strip as the claude block).
-  python3 - "$rc" "$FERRY_CX_MARK_START" "$FERRY_CX_MARK_END" <<'PYEOF'
-import sys
-rc, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
-
-with open(rc) as f:
-    lines = f.readlines()
-
-out, skip = [], False
-for ln in lines:
-    s = ln.rstrip("\n")
-    if s == start:
-        skip = True
-        continue
-    if s == end:
-        skip = False
-        continue
-    if not skip:
-        out.append(ln)
-
-while out and out[-1].strip() == "":
-    out.pop()
-with open(rc, "w") as f:
-    f.writelines(out)
-    if out:
-        f.write("\n")
-PYEOF
-  if (( $? != 0 )); then
-    echo "    WARNING: could not rewrite $rc; leaving the codex wrappers alone." >&2
-    return 1
-  fi
 
   # QUOTED heredoc so $HOME / $@ / $FERRY_FLEET survive verbatim; host, port,
   # key and client name ride as placeholder tokens baked in right after.
@@ -220,7 +187,11 @@ EOF
   block="${block//__FERRY_CX_PORT__/$cx_port}"
   block="${block//__FERRY_CX_KEY__/${(qq)cx_key}}"
   block="${block//__FERRY_CX_NAME__/$CLIENT_NAME}"
-  print -r -- "$block" >> "$rc"
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+        --pair "$FERRY_CX_MARK_START" "$FERRY_CX_MARK_END"; then
+    echo "    The codex wrappers were not installed." >&2
+    return 1
+  fi
 
   echo ">>> codex shell wrappers installed in $rc:"
   echo "    codex-ferry        -> cloud driver lane: heavy"
@@ -327,10 +298,9 @@ except Exception:
     cx_key_src="master_key"
   fi
 
-  _ferry_install_codex_wrappers "$cx_host" "$cx_port" "$cx_key"
-  local _rc=$?
+  _ferry_install_codex_wrappers "$cx_host" "$cx_port" "$cx_key" || return 1
   if (( _wrappers_only )); then
-    return $_rc
+    return 0
   fi
 
   python3 - "$cx_host" "$cx_port" "$cx_key" "$cx_key_src" "$HOME/.config/ferry/codex.json" <<'PYEOF'

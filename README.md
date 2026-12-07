@@ -352,7 +352,7 @@ eval "$(ferry env)"                          # client: HTTP(S)_PROXY / HF_ENDPOI
 uvx whosaid ...                              # uv/PyPI, huggingface_hub, git, curl — via the host
 ```
 
-`ferry env` stays `eval`-able (`--write` persists into `~/.zshrc`); HTTPS goes via `CONNECT` tunneling with backpressure, so a CDN pushing a multi-GB model cannot outrun a slower LAN client.
+`ferry env` stays `eval`-able (`--write` persists into `~/.zshrc`, with a backup); HTTPS goes via `CONNECT` tunneling with backpressure, so a CDN pushing a multi-GB model cannot outrun a slower LAN client.
 
 ## Survive a reboot (host autostart)
 

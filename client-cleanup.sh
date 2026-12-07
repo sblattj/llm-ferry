@@ -583,62 +583,214 @@ if [[ -d "$GOAL_DATA_DIR" ]]; then
 fi
 echo ""
 
+# --- ferry rc helper: the only code that rewrites a shell rc file -------------
+# The same text is in lib/ferry-rcblock.zsh, client-bootstrap.sh and
+# client-cleanup.sh: the two scripts are piped into zsh with no checkout to read
+# from. lib/ferry-rcblock.test.py fails when the copies differ.
+#
+#   _ferry_rc_edit <rc> [--check] [--pair START END]... [--drop PREFIX]...
+#                  [--line PREFIX NEW]
+#
+# Stdin is the new block, markers included; empty stdin only removes. It is
+# stdin because the block can hold a key, and argv is public. ALWAYS redirect
+# stdin: under `curl | zsh` the inherited one is the script itself.
+#   --pair   a block to replace or remove. The new block goes where the first
+#            one was, or at the end of the file when there is none.
+#   --drop   remove lines outside the blocks that start with PREFIX
+#   --line   replace lines that start with PREFIX by NEW
+#   --check  only report damaged markers
+#
+# A damaged pair (a marker missing, twice, out of order, or another ferry marker
+# inside) changes nothing and returns 3: ferry can't tell its own lines from the
+# user's then. Otherwise the old file is saved next to <rc> (mode 0600) and the
+# new one replaces it in one step, through a symlink and with the same mode. An
+# unchanged result writes nothing.
+_ferry_rc_edit() {
+  python3 -c "$(cat <<'PYEOF'
+import datetime, glob, os, re, stat, sys, tempfile
+
+rc, args = sys.argv[1], sys.argv[2:]
+check, pairs, drops, subs = False, [], [], []
+while args:
+    a = args.pop(0)
+    if a == "--check":
+        check = True
+    elif a == "--pair":
+        pairs.append((args.pop(0), args.pop(0)))
+    elif a == "--drop":
+        drops.append(args.pop(0))
+    elif a == "--line":
+        subs.append((args.pop(0), args.pop(0)))
+    else:
+        sys.exit("_ferry_rc_edit: unknown option " + a)
+
+ENC = dict(encoding="utf-8", errors="surrogateescape", newline="")
+
+def read(p):
+    with open(p, **ENC) as f:
+        return f.read()
+
+def put(fd, text):
+    with os.fdopen(fd, "w", **ENC) as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+def fail(msg, code=1):
+    print("    ERROR: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+block = "" if check else sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+real = os.path.realpath(rc)
+try:
+    exists = os.path.exists(real)
+    old = read(real) if exists else ""
+except OSError as e:
+    fail(f"could not read {rc}: {e.strerror}. Nothing was changed.")
+lines = re.findall(r"[^\n]*\n|[^\n]+", old)
+bare = [l.strip() for l in lines]
+any_marker = re.compile(r"# (>>> ferry .+ >>>|<<< ferry .+ <<<)$")
+
+def at(idx):
+    return ", ".join(str(i + 1) for i in idx)
+
+spans, problems = [], []
+for start, end in pairs:
+    s = [i for i, l in enumerate(bare) if l == start]
+    e = [i for i, l in enumerate(bare) if l == end]
+    if not s and not e:
+        continue
+    if not e:
+        problems.append(f"line {at(s)} is '{start}', but its end marker '{end}' is missing")
+    elif not s:
+        problems.append(f"line {at(e)} is '{end}', but its start marker '{start}' is missing")
+    elif len(s) > 1 or len(e) > 1:
+        problems.append(f"'{start}' is on line {at(s)} and '{end}' on line {at(e)}; "
+                        "each may be there only once")
+    elif e[0] < s[0]:
+        problems.append(f"the end marker '{end}' (line {at(e)}) is above its start "
+                        f"marker '{start}' (line {at(s)})")
+    else:
+        inside = [i for i in range(s[0] + 1, e[0]) if any_marker.match(bare[i])]
+        if inside:
+            problems.append(f"the block '{start}' (lines {s[0] + 1} to {e[0] + 1}) has another "
+                            f"ferry marker inside, on line {at(inside)}")
+        else:
+            spans.append((s[0], e[0]))
+if problems:
+    fail(f"the ferry markers in {rc} are damaged, so ferry left the file as it is:\n"
+         + "".join(f"      - {p}\n" for p in problems)
+         + "    To fix: in that file, delete the marker lines named above and the lines ferry\n"
+           "    wrote with them, keep your own lines, then run the same command again.", 3)
+if check:
+    sys.exit(0)
+
+in_block = {i for s, e in spans for i in range(s, e + 1)}
+first = min((s for s, _ in spans), default=None)
+if block and not block.endswith("\n"):
+    block += "\n"
+out, removed = [], 0
+for i, l in enumerate(lines):
+    if i == first and block:
+        out.append(block)
+    if i in in_block or any(l.lstrip().startswith(d) for d in drops):
+        removed += 1
+        continue
+    for prefix, text in subs:
+        if l.startswith(prefix):
+            l = text + "\n"
+    out.append(l)
+if (block and first is None) or (removed and not block):
+    while out and not out[-1].strip():
+        out.pop()
+if block and first is None:
+    if out:
+        if not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append("\n")
+    out.append(block)
+new = "".join(out)
+
+if new != old:
+    # A device key (fk-) that replaces a master key retires it, so the master is
+    # blanked in the backups too: the rule claude.json's backups already follow.
+    KEY = r"(ANTHROPIC_AUTH_TOKEN|FERRY_CODEX_KEY)=(['\"]?)([^\s'\"]+)\2"
+    retired = set()
+    if any(m[2].lower().startswith("fk-") for m in re.findall(KEY, block)):
+        was = "".join(lines[i] for i in sorted(in_block))
+        retired = {m[2] for m in re.findall(KEY, was)
+                   if m[2] != "local" and not m[2].lower().startswith("fk-")}
+
+    def redact(text):
+        return re.sub(KEY, lambda m: m[1] + "='<redacted: replaced by ferry device key>'"
+                      if m[3] in retired else m[0], text)
+
+    tmp = None
+    try:
+        if exists and not os.access(real, os.W_OK):
+            fail(f"{rc} is read-only. Nothing was changed.")
+        if exists:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            # Next to <rc>, not next to a symlink's target: that is often a git
+            # repo of dotfiles, and the backup can hold a key.
+            bak = f"{rc}.ferry.{stamp}.bak"
+            put(os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), redact(old))
+        fd, tmp = tempfile.mkstemp(prefix=".ferry-rc.", dir=os.path.dirname(real))
+        put(fd, new)
+        if exists:
+            mode = stat.S_IMODE(os.stat(real).st_mode)
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            mode = 0o666 & ~mask
+        os.chmod(tmp, mode)
+        os.replace(tmp, real)
+        tmp = None
+        if retired:
+            for p in glob.glob(glob.escape(rc) + ".ferry.*.bak"):
+                text = read(p)
+                if redact(text) != text:
+                    put(os.open(p, os.O_WRONLY | os.O_TRUNC), redact(text))
+    except OSError as e:
+        fail(f"could not rewrite {rc}: {e.strerror}.")
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+    if exists:
+        print(f"    Backup of the old {rc}: {bak}")
+if not block and not subs:
+    print(f"    Removed {removed} ferry line(s) from {rc}")
+PYEOF
+)" "$@"
+}
+# --- end ferry rc helper ---
+
 # --- 5. Strip the shell wrappers + host-code alias from ~/.zshrc ------------
 # Reuses bootstrap's own markers for the wrapper block(s) — the opencode one,
 # the claude one `ferry claude` installs and the codex one `ferry codex`
 # installs (# >>> ferry codex profiles >>>; ~/.codex is never touched) — plus the host-code alias, its
 # comment banner, and the legacy `alias opencode*=` / `alias claude-ferry*=`
-# lines from older hand-wired setups. Delimited-block removal is line-based
-# and safe; the alias/banner are single lines matched exactly.
+# lines from older hand-wired setups. Damaged markers leave the whole file alone;
+# the rest of the cleanup goes on and the exit code says so.
 ZSHRC="$HOME/.zshrc"
+RC_DAMAGED=0
+RC_PAIRS=(
+  --pair "# >>> ferry opencode profiles >>>" "# <<< ferry opencode profiles <<<"
+  --pair "# >>> ferry claude profiles >>>" "# <<< ferry claude profiles <<<"
+  --pair "# >>> ferry codex profiles >>>" "# <<< ferry codex profiles <<<"
+)
 echo ">>> Stripping ferry wrappers from ~/.zshrc..."
 if [[ -f "$ZSHRC" ]]; then
   if [[ $DRY_RUN -eq 1 ]]; then
     hits=$(grep -cE 'ferry opencode profiles|ferry claude profiles|ferry codex profiles|alias host-code=|# LLM-Ferry Shortcut|alias claude-ferry' "$ZSHRC" 2>/dev/null || true)
     echo "    [dry-run] $hits ferry line(s)/marker(s) found in ~/.zshrc"
+    _ferry_rc_edit "$ZSHRC" --check "${RC_PAIRS[@]}" </dev/null || RC_DAMAGED=1
   else
-    python3 - "$ZSHRC" <<'PYEOF'
-import sys
-rc = sys.argv[1]
-with open(rc) as f:
-    lines = f.readlines()
-out, skip, removed = [], False, 0
-for ln in lines:
-    s = ln.rstrip("\n")
-    if s == "# >>> ferry opencode profiles >>>":
-        skip = True; removed += 1; continue
-    if s == "# <<< ferry opencode profiles <<<":
-        skip = False; removed += 1; continue
-    if s == "# >>> ferry claude profiles >>>":
-        skip = True; removed += 1; continue
-    if s == "# <<< ferry claude profiles <<<":
-        skip = False; removed += 1; continue
-    if s == "# >>> ferry codex profiles >>>":
-        skip = True; removed += 1; continue
-    if s == "# <<< ferry codex profiles <<<":
-        skip = False; removed += 1; continue
-    if skip:
-        continue
-    t = s.strip()
-    if (t.startswith("alias host-code=")
-        or t == "# LLM-Ferry Shortcut"
-        or t.startswith("alias opencode-cloud=")
-        or t.startswith("alias opencode-local=")
-        or t.startswith("alias opencode=")
-        or t.startswith("alias claude-ferry=")
-        or t.startswith("alias claude-ferry-local=")):
-        removed += 1
-        continue
-    out.append(ln)
-# Collapse any trailing blank lines the removals may have left.
-while out and out[-1].strip() == "":
-    out.pop()
-with open(rc, "w") as f:
-    f.writelines(out)
-    if out:
-        f.write("\n")
-print(f"    Removed {removed} ferry line(s) from ~/.zshrc")
-PYEOF
+    _ferry_rc_edit "$ZSHRC" "${RC_PAIRS[@]}" \
+      --drop "alias host-code=" --drop "# LLM-Ferry Shortcut" \
+      --drop "alias opencode-cloud=" --drop "alias opencode-local=" --drop "alias opencode=" \
+      --drop "alias claude-ferry=" --drop "alias claude-ferry-local=" \
+      </dev/null || RC_DAMAGED=1
   fi
 else
   echo "    No ~/.zshrc — skipping."
@@ -1062,6 +1214,8 @@ echo ""
 echo "================================================================="
 if [[ $DRY_RUN -eq 1 ]]; then
   echo "DRY RUN COMPLETE — re-run without --dry-run to apply."
+elif [[ $RC_DAMAGED -eq 1 ]]; then
+  echo "CLEANUP DONE EXCEPT ~/.zshrc: it was left as it is (see the ERROR above)."
 else
   echo "\033[1;32mCLEANUP COMPLETE\033[0m"
 fi
@@ -1076,5 +1230,8 @@ echo "  - ~/.prime itself and Prime Agent's models.json (only providers.ferry wa
 echo "    unwired; your other providers stay)"
 echo "  - every agentic coding CLI's own config and login (pi, gemini, aider, ...;"
 echo "    only the <client>-ferry wrappers and ferry's own provider entries went)"
+echo "  - the ~/.zshrc.ferry.*.bak backups, if any (they can hold a ferry key; delete"
+echo "    them once ~/.zshrc looks right)"
 echo "Open a NEW terminal so the stripped wrappers/aliases unload."
 echo "================================================================="
+[[ $RC_DAMAGED -eq 0 ]] || exit 1

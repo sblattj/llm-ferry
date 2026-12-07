@@ -122,62 +122,19 @@ FERRY_OC_MARK_END="# <<< ferry opencode profiles <<<"
 
 _ferry_install_host_wrappers() {
   local rc="$HOME/.zshrc"
-  touch "$rc"
-
-  # Strip the canonical block AND the legacy "(host)" variant, then re-add. Both
-  # spellings go, or absorbing the legacy one would just leave two again.
-  python3 - "$rc" "$FERRY_OC_MARK_START" "$FERRY_OC_MARK_END" <<'PYEOF'
-import sys
-rc, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
-
-# The hand-wired spelling this function exists to absorb. Neither
-# client-bootstrap.sh nor client-cleanup.sh can match it, because both compare
-# marker lines for exact equality.
-legacy_start = "# >>> ferry opencode profiles (host) >>>"
-legacy_end = "# <<< ferry opencode profiles (host) <<<"
-
-with open(rc) as f:
-    lines = f.readlines()
-
-out, skip = [], False
-for ln in lines:
-    s = ln.rstrip("\n")
-    if s in (start, legacy_start):
-        skip = True
-        continue
-    if s in (end, legacy_end):
-        skip = False
-        continue
-    if not skip:
-        out.append(ln)
-
-# A stray `alias opencode-cloud=` / `alias opencode-local=` / `alias
-# opencode-super=` ABOVE a function of the same name makes zsh expand the alias
-# inside `name() {`, which is a parse error on every subsequent
-# `source ~/.zshrc`. client-bootstrap.sh strips these for the same reason.
-def is_legacy_alias(l):
-    t = l.lstrip()
-    return (t.startswith("alias opencode-cloud=")
-            or t.startswith("alias opencode-local=")
-            or t.startswith("alias opencode-super="))
-
-out = [l for l in out if not is_legacy_alias(l)]
-
-while out and out[-1].strip() == "":
-    out.pop()
-with open(rc, "w") as f:
-    f.writelines(out)
-    if out:
-        f.write("\n")
-PYEOF
-  if (( $? != 0 )); then
-    echo "    WARNING: could not rewrite $rc; leaving the shell wrappers alone." >&2
-    return 1
-  fi
-
   # QUOTED heredoc: written verbatim, so the $HOME and $@ inside the functions
   # survive into the file instead of being expanded now.
-  cat <<'EOF' >> "$rc"
+  #
+  # The second pair is the hand-wired "(host)" spelling this function absorbs;
+  # client-bootstrap.sh and client-cleanup.sh can't match it. A stray `alias
+  # opencode-cloud=` ABOVE a function of the same name makes zsh expand the alias
+  # inside `name() {`, a parse error on every subsequent `source ~/.zshrc`, so
+  # those lines go too.
+  if ! _ferry_rc_edit "$rc" \
+        --pair "$FERRY_OC_MARK_START" "$FERRY_OC_MARK_END" \
+        --pair "# >>> ferry opencode profiles (host) >>>" "# <<< ferry opencode profiles (host) <<<" \
+        --drop "alias opencode-cloud=" --drop "alias opencode-local=" \
+        --drop "alias opencode-super=" <<'EOF'
 # >>> ferry opencode profiles >>>
 # Installed by `ferry update` / host-reset.sh on the HOST. The profile FILES
 # these select between are written by `ferry opencode` in the same pass.
@@ -207,6 +164,10 @@ opencode-super() {
 }
 # <<< ferry opencode profiles <<<
 EOF
+  then
+    echo "    The opencode wrappers were not installed." >&2
+    return 1
+  fi
 
   echo ">>> opencode shell wrappers installed in $rc:"
   echo "    opencode-cloud   -> cloud lanes: heavy drives; flash light+explore; medium standard; super-flash compaction/title/summary; general disabled"
@@ -257,37 +218,12 @@ EOF
     local rc="$HOME/.zshrc"
     local start="# >>> ferry env >>>"
     local end="# <<< ferry env <<<"
-    touch "$rc"
-    # Strip any existing ferry env block (inclusive of its markers) before re-adding.
-    python3 - "$rc" "$start" "$end" <<'PYEOF'
-import sys
-rc, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(rc) as f:
-    lines = f.readlines()
-out, skip = [], False
-for ln in lines:
-    s = ln.rstrip("\n")
-    if s == start:
-        skip = True
-        continue
-    if s == end:
-        skip = False
-        continue
-    if not skip:
-        out.append(ln)
-while out and out[-1].strip() == "":
-    out.pop()
-with open(rc, "w") as f:
-    f.writelines(out)
-    if out:
-        f.write("\n")
-PYEOF
-    {
-      echo "$start"
-      echo "$block"
-      echo "$end"
-    } >> "$rc"
-    echo ">>> Appended ferry env block to $rc (host $H). Run: source $rc"
+    if ! print -r -- "$start"$'\n'"$block"$'\n'"$end" \
+          | _ferry_rc_edit "$rc" --pair "$start" "$end"; then
+      echo "    The ferry env block was not written." >&2
+      return 1
+    fi
+    echo ">>> Wrote the ferry env block to $rc (host $H). Run: source $rc"
   else
     print -r -- "$block"
     echo "# eval \"\$(ferry env)\" then run your uv/hf tool (downloads route via $H)" >&2

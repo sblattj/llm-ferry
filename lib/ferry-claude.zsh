@@ -10,7 +10,7 @@
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry claude --host ...` rewrites them; that is the whole point of
-# the marker strip below.
+# replacing the marked block below.
 
 FERRY_CL_MARK_START="# >>> ferry claude profiles >>>"
 FERRY_CL_MARK_END="# <<< ferry claude profiles <<<"
@@ -21,52 +21,6 @@ _ferry_install_claude_wrappers() {
   # a litellm master_key is unchanged. Anything else is baked in verbatim.
   [[ -z "$cl_key" ]] && cl_key="local"
   local rc="$HOME/.zshrc"
-  touch "$rc"
-
-  # Strip the canonical block, then re-add. Legacy `alias claude-ferry=` /
-  # `alias claude-ferry-local=` / `alias claude-ferry-super=` lines go too: an
-  # alias ABOVE a function of the same name makes zsh expand the alias inside
-  # `name() {`, a parse error on every subsequent `source ~/.zshrc` (same
-  # footgun client-bootstrap.sh strips).
-  python3 - "$rc" "$FERRY_CL_MARK_START" "$FERRY_CL_MARK_END" <<'PYEOF'
-import sys
-rc, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
-
-with open(rc) as f:
-    lines = f.readlines()
-
-out, skip = [], False
-for ln in lines:
-    s = ln.rstrip("\n")
-    if s == start:
-        skip = True
-        continue
-    if s == end:
-        skip = False
-        continue
-    if not skip:
-        out.append(ln)
-
-def is_legacy_alias(l):
-    t = l.lstrip()
-    return (t.startswith("alias claude-ferry=")
-            or t.startswith("alias claude-ferry-local=")
-            or t.startswith("alias claude-ferry-super="))
-
-out = [l for l in out if not is_legacy_alias(l)]
-
-while out and out[-1].strip() == "":
-    out.pop()
-with open(rc, "w") as f:
-    f.writelines(out)
-    if out:
-        f.write("\n")
-PYEOF
-  if (( $? != 0 )); then
-    echo "    WARNING: could not rewrite $rc; leaving the claude wrappers alone." >&2
-    return 1
-  fi
-
   # QUOTED heredoc, so the $HOME and $@ inside the functions survive verbatim.
   # Host/port/key ride as placeholder tokens and are baked in by the
   # substitution right after — a quoted heredoc cannot interpolate them itself.
@@ -151,7 +105,17 @@ EOF
   block="${block//__FERRY_CL_PORT__/$cl_port}"
   block="${block//__FERRY_CL_KEY__/$cl_key}"
   block="${block//__FERRY_CL_NAME__/$CLIENT_NAME}"
-  print -r -- "$block" >> "$rc"
+  # Legacy `alias claude-ferry=` / `alias claude-ferry-local=` / `alias
+  # claude-ferry-super=` lines go too: an alias ABOVE a function of the same name
+  # makes zsh expand the alias inside `name() {`, a parse error on every
+  # subsequent `source ~/.zshrc`.
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+        --pair "$FERRY_CL_MARK_START" "$FERRY_CL_MARK_END" \
+        --drop "alias claude-ferry=" --drop "alias claude-ferry-local=" \
+        --drop "alias claude-ferry-super="; then
+    echo "    The claude wrappers were not installed." >&2
+    return 1
+  fi
 
   echo ">>> claude shell wrappers installed in $rc:"
   echo "    claude-ferry        -> cloud pair: heavy drives, flash fans out"
@@ -257,7 +221,7 @@ except Exception:
     return $?
   fi
 
-  _ferry_install_claude_wrappers "$cl_host" "$cl_port" "$cl_key"
+  _ferry_install_claude_wrappers "$cl_host" "$cl_port" "$cl_key" || return 1
 
   # Snapshot any existing claude.json before overwrite, so a lane re-mapping is
   # always reversible (same convention as `ferry opencode`'s config snapshots).

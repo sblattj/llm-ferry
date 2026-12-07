@@ -165,8 +165,18 @@ cmd_install() {
   # Link globally to ~/.local/bin/ferry (+ the ferry-dash companion)
   echo ">>> Creating global symlinks in ~/.local/bin (ferry, ferry-dash)..."
   mkdir -p "$HOME/.local/bin"
-  ln -sfn "${0:A}" "$HOME/.local/bin/ferry"
-  [[ -f "$APP_DIR/ferry-dash" ]] && ln -sfn "$APP_DIR/ferry-dash" "$HOME/.local/bin/ferry-dash"
+  # FERRY_BIN_PATH, not $0: inside a function $0 is the function's name.
+  # A client's single-file CLI already IS ~/.local/bin/ferry, and `ln -sfn` of a
+  # path onto itself replaces the file with a link to itself.
+  local link="$HOME/.local/bin/ferry"
+  if [[ ! -L "$link" && "$link" -ef "$FERRY_BIN_PATH" ]]; then
+    echo "    $link is this ferry itself; nothing to link."
+  else
+    ln -sfn "$FERRY_BIN_PATH" "$link"
+    if [[ -f "$APP_DIR/ferry-dash" ]]; then
+      ln -sfn "$APP_DIR/ferry-dash" "$HOME/.local/bin/ferry-dash"
+    fi
+  fi
 
   echo "================================================================="
   if (( IS_MAC )); then

@@ -218,7 +218,7 @@ fi
 # because it is OS-aware: host-bootstrap.sh unconditionally installs mlx-vlm and
 # the Apple-only models, which fails under set -eu on Linux, whereas cmd_install
 # guards those behind IS_MAC. It also installs the host's shell wrappers at
-# 127.0.0.1 and symlinks ferry into this checkout (its ${0:A} is this ferry).
+# 127.0.0.1 and symlinks ferry into this checkout (its FERRY_BIN_PATH is this ferry).
 # Invoked through zsh so a checkout that lost ferry's exec bit still runs.
 echo ""
 say ">>> Provisioning host dependencies ('ferry install')..."

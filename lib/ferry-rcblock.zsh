@@ -4,7 +4,7 @@
 # from. lib/ferry-rcblock.test.py fails when the copies differ.
 #
 #   _ferry_rc_edit <rc> [--check] [--pair START END]... [--drop PREFIX]...
-#                  [--line PREFIX NEW]
+#                  [--drop-line TEXT]... [--line PREFIX NEW]
 #
 # Stdin is the new block, markers included; empty stdin only removes. It is
 # stdin because the block can hold a key, and argv is public. ALWAYS redirect
@@ -12,6 +12,7 @@
 #   --pair   a block to replace or remove. The new block goes where the first
 #            one was, or at the end of the file when there is none.
 #   --drop   remove lines outside the blocks that start with PREFIX
+#   --drop-line  the same for lines that are exactly TEXT
 #   --line   replace lines that start with PREFIX by NEW
 #   --check  only report damaged markers
 #
@@ -25,7 +26,7 @@ _ferry_rc_edit() {
 import datetime, glob, os, re, stat, sys, tempfile
 
 rc, args = sys.argv[1], sys.argv[2:]
-check, pairs, drops, subs = False, [], [], []
+check, pairs, drops, exact, subs = False, [], [], [], []
 while args:
     a = args.pop(0)
     if a == "--check":
@@ -34,6 +35,8 @@ while args:
         pairs.append((args.pop(0), args.pop(0)))
     elif a == "--drop":
         drops.append(args.pop(0))
+    elif a == "--drop-line":
+        exact.append(args.pop(0))
     elif a == "--line":
         subs.append((args.pop(0), args.pop(0)))
     else:
@@ -108,7 +111,7 @@ out, removed = [], 0
 for i, l in enumerate(lines):
     if i == first and block:
         out.append(block)
-    if i in in_block or any(l.lstrip().startswith(d) for d in drops):
+    if i in in_block or bare[i] in exact or any(l.lstrip().startswith(d) for d in drops):
         removed += 1
         continue
     for prefix, text in subs:

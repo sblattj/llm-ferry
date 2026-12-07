@@ -150,13 +150,16 @@ cmd_install() {
   # Same story one layer out: the opencode-cloud / opencode-local shell
   # wrappers were also client-bootstrap-only, so the host had the profile files
   # and no way to select between them.
-  _ferry_install_host_wrappers
+  # Damaged markers in ~/.zshrc fail these two; the rest of the install still
+  # runs, and the exit code says so.
+  local rc_failed=0
+  _ferry_install_host_wrappers || rc_failed=1
 
   # The claude-ferry / claude-ferry-local shell wrappers, same deal: clients
   # got them via client-bootstrap.sh, so the host needed its own copy pointed
   # at the local front door.
   if (( $+functions[_ferry_install_claude_wrappers] )); then
-    _ferry_install_claude_wrappers 127.0.0.1 "$PORT"
+    _ferry_install_claude_wrappers 127.0.0.1 "$PORT" || rc_failed=1
   fi
 
   # Link globally to ~/.local/bin/ferry (+ the ferry-dash companion)
@@ -176,4 +179,8 @@ cmd_install() {
   fi
   echo "    Ensure ~/.local/bin is in your PATH. Run: ferry --help"
   echo "================================================================="
+  if (( rc_failed )); then
+    echo ">>> NOT done: the shell wrappers in ~/.zshrc (see the ERROR above)." >&2
+    return 1
+  fi
 }

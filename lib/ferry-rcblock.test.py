@@ -193,6 +193,41 @@ class HealthyBlockTest(RcCase):
             self.assertNotIn(master, self.text(path), path)
 
 
+class CallerTest(RcCase):
+    def test_install_finishes_the_rest_when_the_markers_are_damaged(self):
+        """`ferry install` runs under `set -e`: a refused rc edit must not stop it
+        before the ~/.local/bin links."""
+        bindir = self.path("stub-bin")
+        os.makedirs(bindir)
+        uv = os.path.join(bindir, "uv")
+        self.write("#!/bin/sh\nexit 0\n", uv)
+        os.chmod(uv, 0o755)
+        env = self.env()
+        env["PATH"] = bindir + os.pathsep + env["PATH"]
+        link = self.path(".local/bin/ferry")
+        s, e = marks("opencode profiles")
+        for shape, body, ok in (("damaged", f"{s}\nexport OLD=1\n", False),
+                                ("healthy", f"{s}\nexport OLD=1\n{e}\n", True)):
+            with self.subTest(shape=shape):
+                if os.path.lexists(link):
+                    os.unlink(link)
+                self.write(TOP + body + USER)
+                p = subprocess.run([FERRY, "install"], env=env, cwd=self.home, text=True,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+                out = p.stdout + p.stderr
+                self.assertEqual(p.returncode == 0, ok, out)
+                self.assertTrue(os.path.lexists(link), "install stopped early: " + out)
+                self.assertIn("export KEEP=1", self.text())
+                self.assertEqual("To fix" in out, not ok, out)
+
+    def test_cleanup_keeps_a_comment_that_only_starts_like_the_banner(self):
+        mine = "# LLM-Ferry Shortcut notes I wrote\n"
+        self.write(TOP + mine + "# LLM-Ferry Shortcut\nalias host-code='old'\n" + USER)
+        p = self.run_writer(CLEAN)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.text(), TOP + mine + USER)
+
+
 class PipedScriptTest(RcCase):
     def test_piped_scripts_run_to_the_end(self):
         """`curl | zsh`: a helper call that read the inherited stdin would eat

@@ -124,6 +124,30 @@ class ClaudeHarness(unittest.TestCase):
     def count(self, needle):
         return self.rc_text().count(needle)
 
+    def sent(self, var):
+        """What each wrapper hands to claude in one variable, from a stub claude."""
+        bindir = os.path.join(self.home, "sent-bin")
+        os.makedirs(bindir, exist_ok=True)
+        stub = os.path.join(bindir, "claude")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s" "$%s"\n' % var)
+        os.chmod(stub, 0o755)
+        env = self.env(path_prefix=bindir)
+        env.pop("FERRY_FLEET", None)
+        out = []
+        for fn in ("claude-ferry", "claude-ferry-local", "claude-ferry-super"):
+            r = subprocess.run(["zsh", "-c", f"source {self.rc}; {fn}"],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out.append(r.stdout)
+        return out
+
+    def assert_token(self, key):
+        """All three wrappers send `key`, and ~/.zshrc does not hold it (#13)."""
+        self.assertEqual(self.sent("ANTHROPIC_AUTH_TOKEN"), [key] * 3)
+        if key != "local":
+            self.assertNotIn(key, self.rc_text())
+
     def canonical_block(self):
         text = self.rc_text()
         m = re.search(re.escape(CANON_START) + r"(.*?)" + re.escape(CANON_END), text, re.S)
@@ -149,7 +173,7 @@ class WrapperInstallTest(ClaudeHarness):
         # The endpoint is baked into ALL THREE wrappers, and all authenticate as
         # the local ferry proxy rather than a real Anthropic account.
         self.assertEqual(text.count(f"http://{INSTALL_HOST}:{INSTALL_PORT}"), 3)
-        self.assertEqual(text.count("ANTHROPIC_AUTH_TOKEN=local"), 3)
+        self.assert_token("local")
 
     def test_is_idempotent_and_result_parses(self):
         for _ in range(3):
@@ -251,7 +275,7 @@ class MasterKeyTest(ClaudeHarness):
     """v1.22.0 — the front door can sit behind a litellm master_key.
 
     client.json gains an optional `master_key` (or --key passes one); the
-    wrappers then bake it as ANTHROPIC_AUTH_TOKEN instead of the legacy
+    wrappers then send it as ANTHROPIC_AUTH_TOKEN instead of the legacy
     'local', and the claude.json mirror records it — but ONLY when it is a
     real key: a keyless setup must keep 'local' in the wrappers and no
     master_key field in the json, exactly as before.
@@ -272,16 +296,14 @@ class MasterKeyTest(ClaudeHarness):
         with open(os.path.join(self.home, ".config", "ferry", "claude.json")) as f:
             return json.load(f)
 
-    def test_profile_master_key_is_baked_into_all_three_wrappers(self):
+    def test_profile_master_key_is_sent_by_all_three_wrappers(self):
         self.write_client_profile(self.PROFILE_KEY)
         self.assertEqual(self.run_install().returncode, 0)
-        text = self.rc_text()
-        self.assertEqual(text.count(f"ANTHROPIC_AUTH_TOKEN={self.PROFILE_KEY}"), 3)
-        self.assertNotIn("ANTHROPIC_AUTH_TOKEN=local", text)
+        self.assert_token(self.PROFILE_KEY)
 
     def test_no_key_keeps_local_and_leaves_no_master_key_in_the_mirror(self):
         self.assertEqual(self.run_install().returncode, 0)
-        self.assertEqual(self.count("ANTHROPIC_AUTH_TOKEN=local"), 3)
+        self.assert_token("local")
         self.assertNotIn("master_key", self.claude_json())
 
     def test_profile_key_is_mirrored_into_claude_json(self):
@@ -292,31 +314,29 @@ class MasterKeyTest(ClaudeHarness):
     def test_the_key_flag_overrides_the_profile(self):
         self.write_client_profile(self.PROFILE_KEY)
         self.assertEqual(self.run_install("--key", "sk-flag-key").returncode, 0)
-        text = self.rc_text()
-        self.assertEqual(text.count("ANTHROPIC_AUTH_TOKEN=sk-flag-key"), 3)
-        self.assertNotIn(self.PROFILE_KEY, text)
+        self.assert_token("sk-flag-key")
+        self.assertNotIn(self.PROFILE_KEY, self.rc_text())
         self.assertEqual(self.claude_json()["master_key"], "sk-flag-key")
 
     def test_a_literal_local_flag_counts_as_keyless(self):
         # --key local is the keyless default spelled out; the mirror must not
         # record it as if it were a real credential.
         self.assertEqual(self.run_install("--key", "local").returncode, 0)
-        self.assertEqual(self.count("ANTHROPIC_AUTH_TOKEN=local"), 3)
+        self.assert_token("local")
         self.assertNotIn("master_key", self.claude_json())
 
-    def test_re_running_without_a_key_clears_a_stale_baked_key(self):
-        # The block is marker-stripped and rewritten wholesale, so a key
-        # removed from client.json disappears from the wrappers on the next
-        # install instead of surviving as a stale credential.
+    def test_re_running_without_a_key_clears_a_stale_key(self):
+        # A key removed from client.json is gone from the wrappers instead of
+        # surviving as a stale credential.
         self.write_client_profile(self.PROFILE_KEY)
         self.assertEqual(self.run_install().returncode, 0)
         self.write_client_profile()
         self.assertEqual(self.run_install().returncode, 0)
         text = self.rc_text()
         self.assertNotIn(self.PROFILE_KEY, text)
-        self.assertEqual(self.count("ANTHROPIC_AUTH_TOKEN=local"), 3)
+        self.assert_token("local")
 
-    def test_the_wrapper_actually_exports_the_baked_key(self):
+    def test_the_wrapper_actually_exports_the_key(self):
         """Behavioral: source the block and run a stub claude that echoes the
         token it received, so the assertion observes the wrapper's real
         effect rather than re-reading the text we just wrote."""
@@ -375,14 +395,14 @@ class MasterKeyTest(ClaudeHarness):
         r = subprocess.run(["zsh", "-c", "claude"], capture_output=True, text=True, env=env)
         self.assertIn("API=sk-ant-shell-exported", r.stdout)
 
-    def test_a_device_key_is_baked_and_mirrored_as_api_key(self):
+    def test_a_device_key_is_sent_and_mirrored_as_api_key(self):
         fdir = os.path.join(self.home, ".config", "ferry")
         os.makedirs(fdir, exist_ok=True)
         with open(os.path.join(fdir, "client.json"), "w") as f:
             json.dump({"host": INSTALL_HOST, "port": INSTALL_PORT,
                        "api_key": self.DEVICE_KEY, "key_name": "mbp"}, f)
         self.assertEqual(self.run_install().returncode, 0)
-        self.assertEqual(self.rc_text().count(f"ANTHROPIC_AUTH_TOKEN={self.DEVICE_KEY}"), 3)
+        self.assert_token(self.DEVICE_KEY)
         mirror = self.claude_json()
         self.assertEqual(mirror["api_key"], self.DEVICE_KEY)
         self.assertNotIn("master_key", mirror)
@@ -537,20 +557,15 @@ class CustomHeadersTest(ClaudeHarness):
         with open(os.path.join(fdir, "client.json"), "w") as f:
             json.dump({"host": INSTALL_HOST, "port": INSTALL_PORT, "name": name}, f)
 
-    def test_a_host_install_bakes_the_host_identity(self):
-        # No client.json in this throwaway $HOME: CLIENT_MODE=0, so
-        # CLIENT_NAME resolves to the literal "host" (lib/ferry-core.zsh).
+    def test_a_host_install_sends_the_host_identity(self):
+        # No client.json in this throwaway $HOME, so the name is "host".
         self.assertEqual(self.run_install().returncode, 0)
-        text = self.rc_text()
-        self.assertEqual(
-            text.count('ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: host'), 3)
+        self.assertEqual(self.sent("ANTHROPIC_CUSTOM_HEADERS"), ["X-Ferry-Client: host"] * 3)
 
-    def test_a_named_client_profile_bakes_the_client_name(self):
+    def test_a_named_client_profile_sends_the_client_name(self):
         self.write_client_profile_named("laptop")
         self.assertEqual(self.run_install().returncode, 0)
-        text = self.rc_text()
-        self.assertEqual(
-            text.count('ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: laptop'), 3)
+        self.assertEqual(self.sent("ANTHROPIC_CUSTOM_HEADERS"), ["X-Ferry-Client: laptop"] * 3)
 
     def test_the_fleet_conditional_survives_install_time_substitution_unexpanded(self):
         # The template is a QUOTED heredoc (<<'EOF' in

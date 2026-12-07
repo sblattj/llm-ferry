@@ -46,8 +46,23 @@ needs (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, and
 untouched — it's your personal tool. The host gets the same wrappers via
 `ferry install` / `ferry update`, pointed at `127.0.0.1:8090`, and
 `client-reset.sh` re-applies the wiring so `ferry update` delivers it to existing
-clients (re-run the bootstrap one-liner only if the shell block itself needs
-refreshing).
+clients.
+
+**The wrappers hold no machine name and no key.** `claude-ferry*` and `codex-ferry*`
+look both up in `~/.config/ferry` each time they run, so one `~/.zshrc` can be shared
+between machines through a dotfiles repo:
+
+| | With `client.json` (a client) | Without (the host) |
+|---|---|---|
+| name (`X-Ferry-Client`) | its `name`, else the short hostname in lower case | `host` |
+| key | its `api_key`, else its `master_key`, else `local` | `local` |
+
+A key given with `ferry claude --key K` or `ferry codex --key K` wins over both. It is
+kept in `~/.config/ferry/claude.key` or `codex.key` (mode 0600), and the next run
+without `--key` removes it. A changed key in `client.json` is used at the next launch,
+with no setup to rerun. If one of these files is there but can't be read, the wrapper
+says so and starts nothing. The endpoint's host and port are still fixed text in the
+block.
 
 For ChatGPT subscription deployments, the host preserves Claude Code's system
 prompt blocks as Responses `developer` messages. The ChatGPT endpoint rejects
@@ -178,7 +193,7 @@ Two things it deliberately keeps: the `opencode` binary (not ferry's to uninstal
 `ferry env --write`, `ferry opencode --wrappers`, `ferry claude`, `ferry codex`, `client-bootstrap.sh` and `client-cleanup.sh` each replace or remove the lines between their own markers (`# >>> ferry … >>>` and `# <<< ferry … <<<`), plus old ferry alias lines that would clash with the wrappers, through one helper, `_ferry_rc_edit` (`lib/ferry-rcblock.zsh`; the two scripts carry a copy because they are piped into `zsh`).
 
 - **Damaged markers change nothing.** With a marker missing, there twice, out of order, or another ferry marker inside the block, ferry leaves the file as it is, names the marker and its line, says how to fix it, and exits non-zero. The two scripts and `ferry install` finish their other steps first.
-- **Every rewrite keeps a backup** of the old file as `~/.zshrc.ferry.<UTC time>.bak`, mode 0600. It can hold a ferry key. ferry never deletes these. When a device key replaces a master key, the master is blanked in them.
+- **Every rewrite keeps a backup** of the old file as `~/.zshrc.ferry.<UTC time>.bak`, mode 0600. It can hold a ferry key, because the blocks written up to v1.56.3 did. ferry never deletes these. Once a device key is in use, the next `ferry claude` or `ferry codex` blanks an old master key in them.
 - **The new file replaces the old one in one step**, with the same mode, and a symlinked `~/.zshrc` stays a symlink. A run that would change nothing writes nothing. The one thing added without a backup is at the end of the file: the `host-code` alias and the `PATH` line, which `client-bootstrap.sh` appends when they are missing.
 
 ## Reading what the clients sent
@@ -386,7 +401,7 @@ Then, in a terminal wider than 120 columns, `ctrl+p` → **Plugins** lists an *E
 
 ## Codex wiring
 
-**Codex is wired with `-c` overrides in shell functions, not config files.** `ferry codex` writes a marker block (`# >>> ferry codex profiles >>>` … `# <<< ferry codex profiles <<<`) into `~/.zshrc` defining `codex-ferry` (lane `heavy`) and `codex-ferry-flash` (`flash`). Each runs the `codex` binary with `-c model_provider=ferry` plus a `model_providers.ferry` table (`base_url=http://HOST:PORT/v1`, `wire_api="responses"`, `env_key="FERRY_CODEX_KEY"`, `http_headers` carrying `X-Ferry-Client` and, when `$FERRY_FLEET` is set at run time, `X-Ferry-Fleet`) and `-c model="<lane>"`; your own arguments come last so `-m other-lane` wins. Host, port and key are baked at install time so the wrappers work with ferry down; re-running `ferry codex` replaces the block in place (see [the marked blocks in `~/.zshrc`](#the-marked-blocks-in-zshrc)). The only other file is the record `~/.config/ferry/codex.json` (mode 0600; host, port, base URL, lane map, and the key under `api_key` for a device key or `master_key` otherwise, never mislabeled).
+**Codex is wired with `-c` overrides in shell functions, not config files.** `ferry codex` writes a marker block (`# >>> ferry codex profiles >>>` … `# <<< ferry codex profiles <<<`) into `~/.zshrc` defining `codex-ferry` (lane `heavy`) and `codex-ferry-flash` (`flash`). Each runs the `codex` binary with `-c model_provider=ferry` plus a `model_providers.ferry` table (`base_url=http://HOST:PORT/v1`, `wire_api="responses"`, `env_key="FERRY_CODEX_KEY"`, `http_headers` carrying `X-Ferry-Client` and, when `$FERRY_FLEET` is set at run time, `X-Ferry-Fleet`) and `-c model="<lane>"`; your own arguments come last so `-m other-lane` wins. Host and port are baked at install time so the wrappers work with ferry down; the client name and the key are looked up at each launch (see [Claude Code wiring](#claude-code-wiring--the-chatgpt-bridge)); re-running `ferry codex` replaces the block in place (see [the marked blocks in `~/.zshrc`](#the-marked-blocks-in-zshrc)). The only other file is the record `~/.config/ferry/codex.json` (mode 0600; host, port, base URL, lane map, and the key under `api_key` for a device key or `master_key` otherwise, never mislabeled).
 
 **Why overrides and not a profile or `CODEX_HOME`.** Codex 0.158 rejects legacy `[profiles.*]`; the new-style profile is a `<name>.config.toml` file inside `~/.codex`, which ferry never writes; and a separate `CODEX_HOME` loses the ChatGPT login, history and sessions. `-c` touches nothing. The key rides in the `FERRY_CODEX_KEY` env var (config `env_key`), so it stays out of `ps`.
 

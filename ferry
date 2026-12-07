@@ -6008,8 +6008,8 @@ PYEOF
 # client-cleanup.sh: the two scripts are piped into zsh with no checkout to read
 # from. lib/ferry-rcblock.test.py fails when the copies differ.
 #
-#   _ferry_rc_edit <rc> [--check] [--pair START END]... [--drop PREFIX]...
-#                  [--drop-line TEXT]... [--line PREFIX NEW]
+#   _ferry_rc_edit <rc> [--check] [--retire-master] [--pair START END]...
+#                  [--drop PREFIX]... [--drop-line TEXT]... [--line PREFIX NEW]
 #
 # Stdin is the new block, markers included; empty stdin only removes. It is
 # stdin because the block can hold a key, and argv is public. ALWAYS redirect
@@ -6020,6 +6020,8 @@ PYEOF
 #   --drop-line  the same for lines that are exactly TEXT
 #   --line   replace lines that start with PREFIX by NEW
 #   --check  only report damaged markers
+#   --retire-master  a device key is in use now: blank the master keys that
+#            older ferry versions wrote into these blocks, in every backup
 #
 # A damaged pair (a marker missing, twice, out of order, or another ferry marker
 # inside) changes nothing and returns 3: ferry can't tell its own lines from the
@@ -6031,11 +6033,13 @@ _ferry_rc_edit() {
 import datetime, glob, os, re, stat, sys, tempfile
 
 rc, args = sys.argv[1], sys.argv[2:]
-check, pairs, drops, exact, subs = False, [], [], [], []
+check, retire, pairs, drops, exact, subs = False, False, [], [], [], []
 while args:
     a = args.pop(0)
     if a == "--check":
         check = True
+    elif a == "--retire-master":
+        retire = True
     elif a == "--pair":
         pairs.append((args.pop(0), args.pop(0)))
     elif a == "--drop":
@@ -6134,20 +6138,30 @@ if block and first is None:
     out.append(block)
 new = "".join(out)
 
+# Up to v1.56.3 the blocks held the key itself. A device key (fk-) retires a
+# master key, so the master is blanked in the backups too: the rule claude.json's
+# backups already follow. The backups are read as well as the file: the block
+# that held the master may have been replaced in an earlier run. Today's blocks
+# have a double-quoted variable there, which KEY does not match.
+KEY = r"(ANTHROPIC_AUTH_TOKEN|FERRY_CODEX_KEY)=('?)([^\s'\"]+)\2"
+retired, backups = set(), {}
+if retire:
+    for p in glob.glob(glob.escape(rc) + ".ferry.*.bak"):
+        try:
+            backups[p] = read(p)
+        except OSError as e:
+            print(f"    WARNING: could not check {p} for an old key: {e.strerror}", file=sys.stderr)
+    for text in [old, *backups.values()]:
+        for start, end in pairs:
+            for was in re.findall(re.escape(start) + r"\n.*?" + re.escape(end), text, re.S):
+                retired |= {m[2] for m in re.findall(KEY, was)
+                            if m[2] != "local" and not m[2].lower().startswith("fk-")}
+
+def redact(text):
+    return re.sub(KEY, lambda m: m[1] + "='<redacted: replaced by ferry device key>'"
+                  if m[3] in retired else m[0], text)
+
 if new != old:
-    # A device key (fk-) that replaces a master key retires it, so the master is
-    # blanked in the backups too: the rule claude.json's backups already follow.
-    KEY = r"(ANTHROPIC_AUTH_TOKEN|FERRY_CODEX_KEY)=(['\"]?)([^\s'\"]+)\2"
-    retired = set()
-    if any(m[2].lower().startswith("fk-") for m in re.findall(KEY, block)):
-        was = "".join(lines[i] for i in sorted(in_block))
-        retired = {m[2] for m in re.findall(KEY, was)
-                   if m[2] != "local" and not m[2].lower().startswith("fk-")}
-
-    def redact(text):
-        return re.sub(KEY, lambda m: m[1] + "='<redacted: replaced by ferry device key>'"
-                      if m[3] in retired else m[0], text)
-
     tmp = None
     try:
         if exists and not os.access(real, os.W_OK):
@@ -6169,11 +6183,6 @@ if new != old:
         os.chmod(tmp, mode)
         os.replace(tmp, real)
         tmp = None
-        if retired:
-            for p in glob.glob(glob.escape(rc) + ".ferry.*.bak"):
-                text = read(p)
-                if redact(text) != text:
-                    put(os.open(p, os.O_WRONLY | os.O_TRUNC), redact(text))
     except OSError as e:
         fail(f"could not rewrite {rc}: {e.strerror}.")
     finally:
@@ -6181,12 +6190,96 @@ if new != old:
             os.unlink(tmp)
     if exists:
         print(f"    Backup of the old {rc}: {bak}")
+for p, text in backups.items():
+    if redact(text) != text:
+        try:
+            put(os.open(p, os.O_WRONLY | os.O_TRUNC), redact(text))
+        except OSError as e:
+            fail(f"could not blank the old master key in {p}: {e.strerror}.")
 if not block and not subs:
     print(f"    Removed {removed} ferry line(s) from {rc}")
 PYEOF
 )" "$@"
 }
 # --- end ferry rc helper ---
+# The claude-ferry and codex-ferry wrappers look up who they are when they RUN.
+#
+# ~/.zshrc is often shared between machines through a dotfiles repo, so a block
+# in it must not hold this machine's name or key: every machine would then call
+# itself by the same name, and the key would be in git. Both come from ferry's
+# own files on the machine the wrapper runs on:
+#
+#   name  client.json's `name`, else the short hostname in lower case; `host`
+#         when there is no client.json (the front door knows its own machine by
+#         that name). The rule CLIENT_NAME follows in lib/ferry-core.zsh.
+#   key   ~/.config/ferry/<tool>.key when `ferry <tool> --key K` wrote one, else
+#         client.json's api_key, else its master_key, else 'local'.
+#
+# A file that is missing means the default. One that is there but can't be read
+# stops the wrapper: it must not fall back to another name or key.
+
+# Print the lookup function for a block: _ferry_wrapper_lookup <function> <tool>.
+# It sets ferry_name and ferry_key, which the calling wrapper declares local.
+_ferry_wrapper_lookup() {
+  local fn
+  fn=$(cat <<'EOF'
+# Sets ferry_name and ferry_key from ~/.config/ferry on THIS machine, so this
+# file holds neither and can be shared between machines.
+__FERRY_ID_FN__() {
+  emulate -L zsh
+  local conf="$HOME/.config/ferry/client.json" own="$HOME/.config/ferry/__FERRY_ID_TOOL__.key"
+  local out nl=$'\n'
+  ferry_name=host ferry_key=local
+  if [[ -e "$conf" || -L "$conf" ]]; then
+    out=$(command python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        c = json.load(f)
+    name, key = c.get("name") or "", c.get("api_key") or c.get("master_key") or "local"
+    if not (name + key).isprintable():
+        raise ValueError
+except Exception as e:
+    why = e.strerror if isinstance(e, OSError) else "it is damaged"
+    sys.exit("ferry: cannot use %s: %s. Fix it or run the client setup again." % (sys.argv[1], why))
+sys.stdout.reconfigure(encoding="utf-8")
+print(name)
+print(key)
+' "$conf") || return 1
+    ferry_name="${out%%${nl}*}" ferry_key="${out#*${nl}}"
+    [[ -n "$ferry_name" ]] || ferry_name="${(L)$(command hostname -s 2>/dev/null)}"
+  fi
+  if [[ -e "$own" || -L "$own" ]]; then
+    { ferry_key=$(<"$own") } 2>/dev/null
+    if [[ -z "$ferry_key" ]]; then
+      print -u2 -r -- "ferry: cannot read a key from $own. Run: ferry __FERRY_ID_TOOL__"
+      return 1
+    fi
+  fi
+}
+EOF
+)
+  fn="${fn//__FERRY_ID_FN__/$1}"
+  print -r -- "${fn//__FERRY_ID_TOOL__/$2}"
+}
+
+# Keep a key given with --key where only this user can read it:
+# _ferry_wrapper_save_key <tool> <key>. No key, or the one the wrapper finds
+# anyway, removes the file, so a later change in client.json is followed.
+# (client-reset.sh passes client.json's own key as --key on every update.)
+_ferry_wrapper_save_key() {
+  local file="$HOME/.config/ferry/$1.key" key="$2"
+  if [[ -z "$key" || "$key" == "${CLIENT_MASTER_KEY:-local}" ]]; then
+    rm -f "$file" && return 0
+  else
+    # print is a builtin: the key is in no process's arguments.
+    ( umask 077
+      mkdir -p "${file:h}" && print -rn -- "$key" >| "$file.tmp" \
+        && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file" ) && return 0
+  fi
+  echo "    ERROR: could not update $file." >&2
+  return 1
+}
 # _ferry_install_opencode_guardrails — put the local-lane guardrails where
 # opencode will actually read them: the /fan-out command and the
 # spawning-subagents skill.
@@ -8161,33 +8254,36 @@ PYEOF
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry claude --host ...` rewrites them; that is the whole point of
-# replacing the marked block below.
+# replacing the marked block below. The client name and the key are NOT baked:
+# see lib/ferry-wrapperid.zsh.
 
 FERRY_CL_MARK_START="# >>> ferry claude profiles >>>"
 FERRY_CL_MARK_END="# <<< ferry claude profiles <<<"
 
 _ferry_install_claude_wrappers() {
   local cl_host="$1" cl_port="$2" cl_key="${3:-}"
-  # Empty / absent key keeps the legacy 'local' bearer, so a front door without
-  # a litellm master_key is unchanged. Anything else is baked in verbatim.
-  [[ -z "$cl_key" ]] && cl_key="local"
   local rc="$HOME/.zshrc"
+  local -a retire=()
+  # A device key retires the master an older block had in it.
+  if [[ "${(L)cl_key}" == fk-* ]]; then retire=(--retire-master); fi
+  # The key never goes into the block. Saved first: a wrapper must not run with
+  # another key than the one asked for.
+  _ferry_wrapper_save_key claude "$cl_key" || return 1
   # QUOTED heredoc, so the $HOME and $@ inside the functions survive verbatim.
-  # Host/port/key ride as placeholder tokens and are baked in by the
+  # Host/port and the lookup ride as placeholder tokens and are baked in by the
   # substitution right after — a quoted heredoc cannot interpolate them itself.
   local block
   block=$(cat <<'EOF'
 # >>> ferry claude profiles >>>
 # Installed by `ferry claude` / host-reset.sh. ANTHROPIC_BASE_URL carries NO
 # /v1 suffix: Claude Code appends /v1/messages itself, and LiteLLM already
-# serves that path for every lane. AUTH_TOKEN is 'local' unless the front door
-# runs litellm with a master_key (LITELLM_MASTER_KEY) — `ferry claude` bakes
-# the real key from ~/.config/ferry/client.json's api_key, else master_key
-# (or --key) when
-# one is configured, else the 'local' placeholder a keyless LAN setup expects.
+# serves that path for every lane. The client name and the key are looked up in
+# ~/.config/ferry at each launch: the key is the one given to `ferry claude
+# --key`, else client.json's api_key, else its master_key, else the 'local'
+# placeholder a keyless LAN setup expects.
 #
 # Host and port are baked in at install time: the wrapper must work with ferry
-# down, so there is no runtime resolution to fail.
+# down, so nothing is asked over the network.
 #
 # There is deliberately no bare `claude` function — that is the user's personal
 # tool, and wrapping it would hijack sessions they never asked to route
@@ -8199,13 +8295,16 @@ _ferry_install_claude_wrappers() {
 # refuses a device key beside a different credential as ambiguous (401).
 unalias claude-ferry claude-ferry-local claude-ferry-super 2>/dev/null
 
+__FERRY_CL_LOOKUP__
+
 # claude-ferry: the CLOUD pair — heavy drives, flash runs subagents and the
 # haiku-slot background calls.
 claude-ferry() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=heavy \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=flash \
       CLAUDE_CODE_SUBAGENT_MODEL=flash \
@@ -8220,10 +8319,11 @@ claude-ferry() {
 # count against max_tokens AND the GPU lanes' KV budget, which is the same
 # reason `ferry opencode` caps local-lane output at 8k.
 claude-ferry-local() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=local-orch \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=local-sub \
       CLAUDE_CODE_SUBAGENT_MODEL=local-sub \
@@ -8237,10 +8337,11 @@ claude-ferry-local() {
 # claude-ferry-super: heavy drives; super-flash covers background tasks AND
 # subagents. The cheapest cloud profile.
 claude-ferry-super() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=heavy \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=super-flash \
       CLAUDE_CODE_SUBAGENT_MODEL=super-flash \
@@ -8254,13 +8355,12 @@ EOF
 )
   block="${block//__FERRY_CL_HOST__/$cl_host}"
   block="${block//__FERRY_CL_PORT__/$cl_port}"
-  block="${block//__FERRY_CL_KEY__/$cl_key}"
-  block="${block//__FERRY_CL_NAME__/$CLIENT_NAME}"
+  block="${block//__FERRY_CL_LOOKUP__/$(_ferry_wrapper_lookup _claude_ferry_id claude)}"
   # Legacy `alias claude-ferry=` / `alias claude-ferry-local=` / `alias
   # claude-ferry-super=` lines go too: an alias ABOVE a function of the same name
   # makes zsh expand the alias inside `name() {`, a parse error on every
   # subsequent `source ~/.zshrc`.
-  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" "${retire[@]}" \
         --pair "$FERRY_CL_MARK_START" "$FERRY_CL_MARK_END" \
         --drop "alias claude-ferry=" --drop "alias claude-ferry-local=" \
         --drop "alias claude-ferry-super="; then
@@ -8291,9 +8391,10 @@ Usage:
   --wrappers   Install ONLY the zshrc wrappers (used by host-reset.sh).
   --host H     Endpoint host to bake into the wrappers.
   --port P     Endpoint port (default 8090).
-  --key K      Bearer token baked into the wrappers and sent to the front door.
-               Default: client.json's api_key, falling back to master_key;
-               else 'local'.
+  --key K      Bearer token the wrappers send to the front door. Kept in
+               ~/.config/ferry/claude.key (mode 0600), never in ~/.zshrc; a run
+               without --key removes it. Default, looked up at each launch:
+               client.json's api_key, falling back to master_key; else 'local'.
 
 Lane map:  cloud  main=heavy   background=flash
            local  main=local-orch  background=local-sub
@@ -8353,7 +8454,7 @@ except Exception:
   cl_port="${cl_port:-8090}"
 
   # Key precedence: --key, else the client profile's api_key (a v1.39.0 device
-  # key), else its optional master_key, else empty (the installer then bakes the legacy 'local' token). Read fresh from
+  # key), else its optional master_key, else empty (the wrappers then send the legacy 'local' token). Read fresh from
   # client.json — same reason host/port are — because `ferry claude --wrappers`
   # runs from host-reset.sh, which may run before/outside a normal CLI boot.
   # The value only lands in files, never on stdout.
@@ -9168,7 +9269,8 @@ PYEOF
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry codex --host ...` rewrites them; that is the whole point of
-# replacing the marked block below.
+# replacing the marked block below. The client name and the key are NOT baked:
+# see lib/ferry-wrapperid.zsh.
 
 FERRY_CX_MARK_START="# >>> ferry codex profiles >>>"
 FERRY_CX_MARK_END="# <<< ferry codex profiles <<<"
@@ -9271,17 +9373,19 @@ PYEOF
 
 _ferry_install_codex_wrappers() {
   local cx_host="$1" cx_port="$2" cx_key="${3:-}"
-  # Empty / absent key keeps the legacy 'local' bearer, so a front door without
-  # a litellm master_key is unchanged. Anything else is baked in verbatim.
-  [[ -z "$cx_key" ]] && cx_key="local"
   local rc="$HOME/.zshrc"
+  local -a retire=()
+  # Same as the claude wrappers: the key is saved privately, never in the block,
+  # and a device key retires the master an older block had in it.
+  if [[ "${(L)cx_key}" == fk-* ]]; then retire=(--retire-master); fi
+  _ferry_wrapper_save_key codex "$cx_key" || return 1
 
   # The wrappers reference this file; write it first so a wrapper never points
   # at nothing. A failure only costs subagent model names, so warn, don't abort.
   _ferry_write_codex_catalog || echo "    WARNING: could not write ~/.config/ferry/codex-catalog.json" >&2
 
-  # QUOTED heredoc so $HOME / $@ / $FERRY_FLEET survive verbatim; host, port,
-  # key and client name ride as placeholder tokens baked in right after.
+  # QUOTED heredoc so $HOME / $@ / $FERRY_FLEET survive verbatim; host, port
+  # and the lookup ride as placeholder tokens filled in right after.
   local block
   block=$(cat <<'EOF'
 # >>> ferry codex profiles >>>
@@ -9300,17 +9404,22 @@ _ferry_install_codex_wrappers() {
 # them). model_reasoning_effort=high plus the catalog's high defaults run the
 # parent and spawned subagents at high effort. light / super-light resolve to flash / super-flash at the front door.
 #
-# Host, port and key are baked at install time: the wrapper must work with
-# ferry down. There is deliberately no bare `codex` function. `codex` is
+# Host, port: baked at install time, because the wrapper must work with ferry
+# down. The client name and the key are looked up in ~/.config/ferry at each
+# launch: the key is the one given to `ferry codex --key`, else client.json's
+# api_key, else its master_key, else 'local'. There is deliberately no bare `codex` function. `codex` is
 # resolved by name at run time so a user's own function/alias still applies.
 unalias codex-ferry codex-ferry-flash 2>/dev/null
 
+__FERRY_CX_LOOKUP__
+
 _codex_ferry_run() {
-  local model="$1"; shift
-  local hdrs='{"X-Ferry-Client"="__FERRY_CX_NAME__"'
+  local model="$1" ferry_name ferry_key; shift
+  _codex_ferry_id || return 1
+  local hdrs="{\"X-Ferry-Client\"=\"${ferry_name}\""
   [[ -n "${FERRY_FLEET:-}" ]] && hdrs+=",\"X-Ferry-Fleet\"=\"${FERRY_FLEET}\""
   hdrs+='}'
-  FERRY_CODEX_KEY=__FERRY_CX_KEY__ codex \
+  FERRY_CODEX_KEY="$ferry_key" codex \
       -c model_provider=ferry \
       -c 'model_providers.ferry.name="Ferry"' \
       -c 'model_providers.ferry.base_url="http://__FERRY_CX_HOST__:__FERRY_CX_PORT__/v1"' \
@@ -9333,9 +9442,8 @@ EOF
 )
   block="${block//__FERRY_CX_HOST__/$cx_host}"
   block="${block//__FERRY_CX_PORT__/$cx_port}"
-  block="${block//__FERRY_CX_KEY__/${(qq)cx_key}}"
-  block="${block//__FERRY_CX_NAME__/$CLIENT_NAME}"
-  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+  block="${block//__FERRY_CX_LOOKUP__/$(_ferry_wrapper_lookup _codex_ferry_id codex)}"
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" "${retire[@]}" \
         --pair "$FERRY_CX_MARK_START" "$FERRY_CX_MARK_END"; then
     echo "    The codex wrappers were not installed." >&2
     return 1
@@ -9364,9 +9472,11 @@ Usage:
   --wrappers   Install ONLY the zshrc wrappers (used by host-reset.sh).
   --host H     Endpoint host to bake into the wrappers.
   --port P     Endpoint port (default 8090).
-  --key K      Bearer token baked into the wrappers (sent via the
-               FERRY_CODEX_KEY env var, never argv). Default: client.json's
-               api_key, falling back to master_key; else 'local'.
+  --key K      Bearer token the wrappers send (via the FERRY_CODEX_KEY env
+               var, never argv). Kept in ~/.config/ferry/codex.key (mode 0600),
+               never in ~/.zshrc; a run without --key removes it. Default,
+               looked up at each launch: client.json's api_key, falling back to
+               master_key; else 'local'.
 
 Codex is wired with `-c` overrides at launch (Responses API, /v1/responses);
 ~/.codex/config.toml and CODEX_HOME are never touched.
@@ -9420,7 +9530,7 @@ except Exception:
   cx_port="${cx_port:-8090}"
 
   # Key precedence: --key, else client.json api_key (v1.39.0 device key), else
-  # master_key, else CLIENT_MASTER_KEY, else empty (installer bakes 'local').
+  # master_key, else CLIENT_MASTER_KEY, else empty (the wrappers send 'local').
   # The label records WHICH source won, for codex.json.
   local cx_key_src=""
   if [[ -n "$cx_key" ]]; then

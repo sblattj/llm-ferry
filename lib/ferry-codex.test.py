@@ -113,6 +113,17 @@ class CodexHarness(unittest.TestCase):
         os.chmod(stub, 0o755)
         return bindir
 
+    def assert_key(self, key):
+        """Both wrappers send `key`, and ~/.zshrc does not hold it (#13)."""
+        bindir = self.make_stub()
+        for fn in ("codex-ferry", "codex-ferry-flash"):
+            r = subprocess.run(["zsh", "-c", f"source {self.rc}; {fn}"], capture_output=True,
+                               text=True, env=self.env(path_prefix=bindir))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"ENVKEY:{key}\n", r.stdout, fn)
+        if key != "local":
+            self.assertNotIn(key, self.rc_text())
+
 
 class WrapperInstallTest(CodexHarness):
     def test_fresh_install_writes_one_block_with_all_wrappers(self):
@@ -156,11 +167,11 @@ class WrapperInstallTest(CodexHarness):
         self.assertIn("http://newhost:8090/v1", text)
         self.assertNotIn("oldhost", text)
 
-    def test_host_port_and_keyless_default_are_baked(self):
+    def test_host_and_port_are_baked_and_keyless_sends_local(self):
         self.run_install(host="gpu-box.local", port="9191")
         text = self.rc_text()
         self.assertIn("http://gpu-box.local:9191/v1", text)
-        self.assertIn("FERRY_CODEX_KEY=local codex", text.replace("'local'", "local"))
+        self.assert_key("local")
 
     def test_wrappers_flag_writes_only_the_zshrc_block(self):
         r = self.run_install("--wrappers")
@@ -173,7 +184,7 @@ class WrapperInstallTest(CodexHarness):
         self.write_client_json(host="h", port=8090, master_key="sk-master-1",
                                api_key="fk-device-1")
         self.assertEqual(self.run_install(with_host=False).returncode, 0)
-        self.assertIn("FERRY_CODEX_KEY='fk-device-1' codex", self.rc_text())
+        self.assert_key("fk-device-1")
         self.assertNotIn("sk-master-1", self.rc_text())
         cfg = self.codex_cfg()
         self.assertEqual(cfg["api_key"], "fk-device-1")
@@ -183,7 +194,7 @@ class WrapperInstallTest(CodexHarness):
     def test_master_key_used_when_no_device_key(self):
         self.write_client_json(host="h", port=8090, master_key="sk-master-1")
         self.assertEqual(self.run_install(with_host=False).returncode, 0)
-        self.assertIn("FERRY_CODEX_KEY='sk-master-1' codex", self.rc_text())
+        self.assert_key("sk-master-1")
         cfg = self.codex_cfg()
         self.assertEqual(cfg["master_key"], "sk-master-1")
         self.assertEqual(cfg["key_source"], "master_key")
@@ -191,7 +202,7 @@ class WrapperInstallTest(CodexHarness):
     def test_explicit_key_flag_beats_client_json(self):
         self.write_client_json(host="h", port=8090, api_key="fk-device-1")
         self.assertEqual(self.run_install("--key", "fk-flagged", with_host=False).returncode, 0)
-        self.assertIn("FERRY_CODEX_KEY='fk-flagged' codex", self.rc_text())
+        self.assert_key("fk-flagged")
         self.assertNotIn("fk-device-1", self.rc_text())
 
     def test_client_json_supplies_host_and_port(self):

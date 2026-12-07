@@ -20,7 +20,8 @@
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry codex --host ...` rewrites them; that is the whole point of
-# replacing the marked block below.
+# replacing the marked block below. The client name and the key are NOT baked:
+# see lib/ferry-wrapperid.zsh.
 
 FERRY_CX_MARK_START="# >>> ferry codex profiles >>>"
 FERRY_CX_MARK_END="# <<< ferry codex profiles <<<"
@@ -123,17 +124,19 @@ PYEOF
 
 _ferry_install_codex_wrappers() {
   local cx_host="$1" cx_port="$2" cx_key="${3:-}"
-  # Empty / absent key keeps the legacy 'local' bearer, so a front door without
-  # a litellm master_key is unchanged. Anything else is baked in verbatim.
-  [[ -z "$cx_key" ]] && cx_key="local"
   local rc="$HOME/.zshrc"
+  local -a retire=()
+  # Same as the claude wrappers: the key is saved privately, never in the block,
+  # and a device key retires the master an older block had in it.
+  if [[ "${(L)cx_key}" == fk-* ]]; then retire=(--retire-master); fi
+  _ferry_wrapper_save_key codex "$cx_key" || return 1
 
   # The wrappers reference this file; write it first so a wrapper never points
   # at nothing. A failure only costs subagent model names, so warn, don't abort.
   _ferry_write_codex_catalog || echo "    WARNING: could not write ~/.config/ferry/codex-catalog.json" >&2
 
-  # QUOTED heredoc so $HOME / $@ / $FERRY_FLEET survive verbatim; host, port,
-  # key and client name ride as placeholder tokens baked in right after.
+  # QUOTED heredoc so $HOME / $@ / $FERRY_FLEET survive verbatim; host, port
+  # and the lookup ride as placeholder tokens filled in right after.
   local block
   block=$(cat <<'EOF'
 # >>> ferry codex profiles >>>
@@ -152,17 +155,22 @@ _ferry_install_codex_wrappers() {
 # them). model_reasoning_effort=high plus the catalog's high defaults run the
 # parent and spawned subagents at high effort. light / super-light resolve to flash / super-flash at the front door.
 #
-# Host, port and key are baked at install time: the wrapper must work with
-# ferry down. There is deliberately no bare `codex` function. `codex` is
+# Host, port: baked at install time, because the wrapper must work with ferry
+# down. The client name and the key are looked up in ~/.config/ferry at each
+# launch: the key is the one given to `ferry codex --key`, else client.json's
+# api_key, else its master_key, else 'local'. There is deliberately no bare `codex` function. `codex` is
 # resolved by name at run time so a user's own function/alias still applies.
 unalias codex-ferry codex-ferry-flash 2>/dev/null
 
+__FERRY_CX_LOOKUP__
+
 _codex_ferry_run() {
-  local model="$1"; shift
-  local hdrs='{"X-Ferry-Client"="__FERRY_CX_NAME__"'
+  local model="$1" ferry_name ferry_key; shift
+  _codex_ferry_id || return 1
+  local hdrs="{\"X-Ferry-Client\"=\"${ferry_name}\""
   [[ -n "${FERRY_FLEET:-}" ]] && hdrs+=",\"X-Ferry-Fleet\"=\"${FERRY_FLEET}\""
   hdrs+='}'
-  FERRY_CODEX_KEY=__FERRY_CX_KEY__ codex \
+  FERRY_CODEX_KEY="$ferry_key" codex \
       -c model_provider=ferry \
       -c 'model_providers.ferry.name="Ferry"' \
       -c 'model_providers.ferry.base_url="http://__FERRY_CX_HOST__:__FERRY_CX_PORT__/v1"' \
@@ -185,9 +193,8 @@ EOF
 )
   block="${block//__FERRY_CX_HOST__/$cx_host}"
   block="${block//__FERRY_CX_PORT__/$cx_port}"
-  block="${block//__FERRY_CX_KEY__/${(qq)cx_key}}"
-  block="${block//__FERRY_CX_NAME__/$CLIENT_NAME}"
-  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+  block="${block//__FERRY_CX_LOOKUP__/$(_ferry_wrapper_lookup _codex_ferry_id codex)}"
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" "${retire[@]}" \
         --pair "$FERRY_CX_MARK_START" "$FERRY_CX_MARK_END"; then
     echo "    The codex wrappers were not installed." >&2
     return 1
@@ -216,9 +223,11 @@ Usage:
   --wrappers   Install ONLY the zshrc wrappers (used by host-reset.sh).
   --host H     Endpoint host to bake into the wrappers.
   --port P     Endpoint port (default 8090).
-  --key K      Bearer token baked into the wrappers (sent via the
-               FERRY_CODEX_KEY env var, never argv). Default: client.json's
-               api_key, falling back to master_key; else 'local'.
+  --key K      Bearer token the wrappers send (via the FERRY_CODEX_KEY env
+               var, never argv). Kept in ~/.config/ferry/codex.key (mode 0600),
+               never in ~/.zshrc; a run without --key removes it. Default,
+               looked up at each launch: client.json's api_key, falling back to
+               master_key; else 'local'.
 
 Codex is wired with `-c` overrides at launch (Responses API, /v1/responses);
 ~/.codex/config.toml and CODEX_HOME are never touched.
@@ -272,7 +281,7 @@ except Exception:
   cx_port="${cx_port:-8090}"
 
   # Key precedence: --key, else client.json api_key (v1.39.0 device key), else
-  # master_key, else CLIENT_MASTER_KEY, else empty (installer bakes 'local').
+  # master_key, else CLIENT_MASTER_KEY, else empty (the wrappers send 'local').
   # The label records WHICH source won, for codex.json.
   local cx_key_src=""
   if [[ -n "$cx_key" ]]; then

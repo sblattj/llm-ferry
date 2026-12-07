@@ -917,8 +917,8 @@ fi
 # client-cleanup.sh: the two scripts are piped into zsh with no checkout to read
 # from. lib/ferry-rcblock.test.py fails when the copies differ.
 #
-#   _ferry_rc_edit <rc> [--check] [--pair START END]... [--drop PREFIX]...
-#                  [--drop-line TEXT]... [--line PREFIX NEW]
+#   _ferry_rc_edit <rc> [--check] [--retire-master] [--pair START END]...
+#                  [--drop PREFIX]... [--drop-line TEXT]... [--line PREFIX NEW]
 #
 # Stdin is the new block, markers included; empty stdin only removes. It is
 # stdin because the block can hold a key, and argv is public. ALWAYS redirect
@@ -929,6 +929,8 @@ fi
 #   --drop-line  the same for lines that are exactly TEXT
 #   --line   replace lines that start with PREFIX by NEW
 #   --check  only report damaged markers
+#   --retire-master  a device key is in use now: blank the master keys that
+#            older ferry versions wrote into these blocks, in every backup
 #
 # A damaged pair (a marker missing, twice, out of order, or another ferry marker
 # inside) changes nothing and returns 3: ferry can't tell its own lines from the
@@ -940,11 +942,13 @@ _ferry_rc_edit() {
 import datetime, glob, os, re, stat, sys, tempfile
 
 rc, args = sys.argv[1], sys.argv[2:]
-check, pairs, drops, exact, subs = False, [], [], [], []
+check, retire, pairs, drops, exact, subs = False, False, [], [], [], []
 while args:
     a = args.pop(0)
     if a == "--check":
         check = True
+    elif a == "--retire-master":
+        retire = True
     elif a == "--pair":
         pairs.append((args.pop(0), args.pop(0)))
     elif a == "--drop":
@@ -1043,20 +1047,30 @@ if block and first is None:
     out.append(block)
 new = "".join(out)
 
+# Up to v1.56.3 the blocks held the key itself. A device key (fk-) retires a
+# master key, so the master is blanked in the backups too: the rule claude.json's
+# backups already follow. The backups are read as well as the file: the block
+# that held the master may have been replaced in an earlier run. Today's blocks
+# have a double-quoted variable there, which KEY does not match.
+KEY = r"(ANTHROPIC_AUTH_TOKEN|FERRY_CODEX_KEY)=('?)([^\s'\"]+)\2"
+retired, backups = set(), {}
+if retire:
+    for p in glob.glob(glob.escape(rc) + ".ferry.*.bak"):
+        try:
+            backups[p] = read(p)
+        except OSError as e:
+            print(f"    WARNING: could not check {p} for an old key: {e.strerror}", file=sys.stderr)
+    for text in [old, *backups.values()]:
+        for start, end in pairs:
+            for was in re.findall(re.escape(start) + r"\n.*?" + re.escape(end), text, re.S):
+                retired |= {m[2] for m in re.findall(KEY, was)
+                            if m[2] != "local" and not m[2].lower().startswith("fk-")}
+
+def redact(text):
+    return re.sub(KEY, lambda m: m[1] + "='<redacted: replaced by ferry device key>'"
+                  if m[3] in retired else m[0], text)
+
 if new != old:
-    # A device key (fk-) that replaces a master key retires it, so the master is
-    # blanked in the backups too: the rule claude.json's backups already follow.
-    KEY = r"(ANTHROPIC_AUTH_TOKEN|FERRY_CODEX_KEY)=(['\"]?)([^\s'\"]+)\2"
-    retired = set()
-    if any(m[2].lower().startswith("fk-") for m in re.findall(KEY, block)):
-        was = "".join(lines[i] for i in sorted(in_block))
-        retired = {m[2] for m in re.findall(KEY, was)
-                   if m[2] != "local" and not m[2].lower().startswith("fk-")}
-
-    def redact(text):
-        return re.sub(KEY, lambda m: m[1] + "='<redacted: replaced by ferry device key>'"
-                      if m[3] in retired else m[0], text)
-
     tmp = None
     try:
         if exists and not os.access(real, os.W_OK):
@@ -1078,11 +1092,6 @@ if new != old:
         os.chmod(tmp, mode)
         os.replace(tmp, real)
         tmp = None
-        if retired:
-            for p in glob.glob(glob.escape(rc) + ".ferry.*.bak"):
-                text = read(p)
-                if redact(text) != text:
-                    put(os.open(p, os.O_WRONLY | os.O_TRUNC), redact(text))
     except OSError as e:
         fail(f"could not rewrite {rc}: {e.strerror}.")
     finally:
@@ -1090,6 +1099,12 @@ if new != old:
             os.unlink(tmp)
     if exists:
         print(f"    Backup of the old {rc}: {bak}")
+for p, text in backups.items():
+    if redact(text) != text:
+        try:
+            put(os.open(p, os.O_WRONLY | os.O_TRUNC), redact(text))
+        except OSError as e:
+            fail(f"could not blank the old master key in {p}: {e.strerror}.")
 if not block and not subs:
     print(f"    Removed {removed} ferry line(s) from {rc}")
 PYEOF

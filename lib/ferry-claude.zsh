@@ -10,33 +10,36 @@
 # Host and port are BAKED into the wrappers at install time on purpose: the
 # function must work with ferry down, so there is no runtime lookup to fail.
 # Re-running `ferry claude --host ...` rewrites them; that is the whole point of
-# replacing the marked block below.
+# replacing the marked block below. The client name and the key are NOT baked:
+# see lib/ferry-wrapperid.zsh.
 
 FERRY_CL_MARK_START="# >>> ferry claude profiles >>>"
 FERRY_CL_MARK_END="# <<< ferry claude profiles <<<"
 
 _ferry_install_claude_wrappers() {
   local cl_host="$1" cl_port="$2" cl_key="${3:-}"
-  # Empty / absent key keeps the legacy 'local' bearer, so a front door without
-  # a litellm master_key is unchanged. Anything else is baked in verbatim.
-  [[ -z "$cl_key" ]] && cl_key="local"
   local rc="$HOME/.zshrc"
+  local -a retire=()
+  # A device key retires the master an older block had in it.
+  if [[ "${(L)cl_key}" == fk-* ]]; then retire=(--retire-master); fi
+  # The key never goes into the block. Saved first: a wrapper must not run with
+  # another key than the one asked for.
+  _ferry_wrapper_save_key claude "$cl_key" || return 1
   # QUOTED heredoc, so the $HOME and $@ inside the functions survive verbatim.
-  # Host/port/key ride as placeholder tokens and are baked in by the
+  # Host/port and the lookup ride as placeholder tokens and are baked in by the
   # substitution right after — a quoted heredoc cannot interpolate them itself.
   local block
   block=$(cat <<'EOF'
 # >>> ferry claude profiles >>>
 # Installed by `ferry claude` / host-reset.sh. ANTHROPIC_BASE_URL carries NO
 # /v1 suffix: Claude Code appends /v1/messages itself, and LiteLLM already
-# serves that path for every lane. AUTH_TOKEN is 'local' unless the front door
-# runs litellm with a master_key (LITELLM_MASTER_KEY) — `ferry claude` bakes
-# the real key from ~/.config/ferry/client.json's api_key, else master_key
-# (or --key) when
-# one is configured, else the 'local' placeholder a keyless LAN setup expects.
+# serves that path for every lane. The client name and the key are looked up in
+# ~/.config/ferry at each launch: the key is the one given to `ferry claude
+# --key`, else client.json's api_key, else its master_key, else the 'local'
+# placeholder a keyless LAN setup expects.
 #
 # Host and port are baked in at install time: the wrapper must work with ferry
-# down, so there is no runtime resolution to fail.
+# down, so nothing is asked over the network.
 #
 # There is deliberately no bare `claude` function — that is the user's personal
 # tool, and wrapping it would hijack sessions they never asked to route
@@ -48,13 +51,16 @@ _ferry_install_claude_wrappers() {
 # refuses a device key beside a different credential as ambiguous (401).
 unalias claude-ferry claude-ferry-local claude-ferry-super 2>/dev/null
 
+__FERRY_CL_LOOKUP__
+
 # claude-ferry: the CLOUD pair — heavy drives, flash runs subagents and the
 # haiku-slot background calls.
 claude-ferry() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=heavy \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=flash \
       CLAUDE_CODE_SUBAGENT_MODEL=flash \
@@ -69,10 +75,11 @@ claude-ferry() {
 # count against max_tokens AND the GPU lanes' KV budget, which is the same
 # reason `ferry opencode` caps local-lane output at 8k.
 claude-ferry-local() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=local-orch \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=local-sub \
       CLAUDE_CODE_SUBAGENT_MODEL=local-sub \
@@ -86,10 +93,11 @@ claude-ferry-local() {
 # claude-ferry-super: heavy drives; super-flash covers background tasks AND
 # subagents. The cheapest cloud profile.
 claude-ferry-super() {
-  local nl=$'\n'
+  local nl=$'\n' ferry_name ferry_key
+  _claude_ferry_id || return 1
   env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL="http://__FERRY_CL_HOST__:__FERRY_CL_PORT__" \
-      ANTHROPIC_AUTH_TOKEN=__FERRY_CL_KEY__ \
-      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: __FERRY_CL_NAME__${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
+      ANTHROPIC_AUTH_TOKEN="$ferry_key" \
+      ANTHROPIC_CUSTOM_HEADERS="X-Ferry-Client: ${ferry_name}${FERRY_FLEET:+${nl}X-Ferry-Fleet: $FERRY_FLEET}" \
       ANTHROPIC_MODEL=heavy \
       ANTHROPIC_DEFAULT_HAIKU_MODEL=super-flash \
       CLAUDE_CODE_SUBAGENT_MODEL=super-flash \
@@ -103,13 +111,12 @@ EOF
 )
   block="${block//__FERRY_CL_HOST__/$cl_host}"
   block="${block//__FERRY_CL_PORT__/$cl_port}"
-  block="${block//__FERRY_CL_KEY__/$cl_key}"
-  block="${block//__FERRY_CL_NAME__/$CLIENT_NAME}"
+  block="${block//__FERRY_CL_LOOKUP__/$(_ferry_wrapper_lookup _claude_ferry_id claude)}"
   # Legacy `alias claude-ferry=` / `alias claude-ferry-local=` / `alias
   # claude-ferry-super=` lines go too: an alias ABOVE a function of the same name
   # makes zsh expand the alias inside `name() {`, a parse error on every
   # subsequent `source ~/.zshrc`.
-  if ! print -r -- "$block" | _ferry_rc_edit "$rc" \
+  if ! print -r -- "$block" | _ferry_rc_edit "$rc" "${retire[@]}" \
         --pair "$FERRY_CL_MARK_START" "$FERRY_CL_MARK_END" \
         --drop "alias claude-ferry=" --drop "alias claude-ferry-local=" \
         --drop "alias claude-ferry-super="; then
@@ -140,9 +147,10 @@ Usage:
   --wrappers   Install ONLY the zshrc wrappers (used by host-reset.sh).
   --host H     Endpoint host to bake into the wrappers.
   --port P     Endpoint port (default 8090).
-  --key K      Bearer token baked into the wrappers and sent to the front door.
-               Default: client.json's api_key, falling back to master_key;
-               else 'local'.
+  --key K      Bearer token the wrappers send to the front door. Kept in
+               ~/.config/ferry/claude.key (mode 0600), never in ~/.zshrc; a run
+               without --key removes it. Default, looked up at each launch:
+               client.json's api_key, falling back to master_key; else 'local'.
 
 Lane map:  cloud  main=heavy   background=flash
            local  main=local-orch  background=local-sub
@@ -202,7 +210,7 @@ except Exception:
   cl_port="${cl_port:-8090}"
 
   # Key precedence: --key, else the client profile's api_key (a v1.39.0 device
-  # key), else its optional master_key, else empty (the installer then bakes the legacy 'local' token). Read fresh from
+  # key), else its optional master_key, else empty (the wrappers then send the legacy 'local' token). Read fresh from
   # client.json — same reason host/port are — because `ferry claude --wrappers`
   # runs from host-reset.sh, which may run before/outside a normal CLI boot.
   # The value only lands in files, never on stdout.

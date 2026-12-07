@@ -179,18 +179,31 @@ class HealthyBlockTest(RcCase):
         self.assertEqual(self.backups(), [])
 
     def test_a_replaced_master_key_does_not_survive_in_the_backups(self):
-        """Same rule as claude.json's backups: a device key retires the master."""
-        master, device = "sk-made-up-master", "fk-made-up-device"
-        for cmd in ("claude", "codex"):
-            p = self.run_writer([FERRY, cmd, "--wrappers", "--key", master] + LOCAL)
-            self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn(master, self.text())
-        for cmd in ("claude", "codex"):
-            p = self.run_writer([FERRY, cmd, "--wrappers", "--key", device] + LOCAL)
-            self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(self.backups())
+        """Same rule as claude.json's backups: a device key retires the master.
+        Up to v1.56.3 the blocks held the key itself. The run that replaces such a
+        block may still use the master; the device key comes later, in a run that
+        changes nothing in ~/.zshrc. The user's own setting is not ferry's."""
+        master, device, own = "sk-made-up-master", "fk-made-up-device", "sk-made-up-own"
+        (cs, ce), (xs, xe) = marks("claude profiles"), marks("codex profiles")
+        self.write(f"export ANTHROPIC_AUTH_TOKEN={own}\n"
+                   f"{cs}\n  ANTHROPIC_AUTH_TOKEN={master} \\\n{ce}\n"
+                   f"{xs}\n  FERRY_CODEX_KEY='{master}' codex \\\n{xe}\n")
+
+        def rewire(key):
+            for cmd in ("claude", "codex"):
+                p = self.run_writer([FERRY, cmd, "--wrappers", "--key", key] + LOCAL)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertNotIn(key, p.stdout + p.stderr)
+
+        rewire(master)
+        self.assertNotIn(master, self.text())
+        self.assertTrue(any(master in self.text(b) for b in self.backups()))  # control
+        before, count = self.text(), len(self.backups())
+        rewire(device)
+        self.assertEqual((self.text(), len(self.backups())), (before, count))
         for path in [self.rc] + self.backups():
             self.assertNotIn(master, self.text(path), path)
+            self.assertIn(own, self.text(path), path)
 
 
 class CallerTest(RcCase):

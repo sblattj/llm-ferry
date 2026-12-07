@@ -46,7 +46,9 @@ needs (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, and
 untouched — it's your personal tool. The host gets the same wrappers via
 `ferry install` / `ferry update`, pointed at `127.0.0.1:8090`, and
 `client-reset.sh` re-applies the wiring so `ferry update` delivers it to existing
-clients.
+clients whose `client.json` has `"claude_mode": "full"` (`"codex_mode"` for the Codex
+wrappers). With `none` or no such field it leaves the block as it is: run `ferry claude`
+or `ferry codex`, or the bootstrap one-liner again.
 
 **The wrappers hold no machine name and no key.** `claude-ferry*` and `codex-ferry*`
 look both up in `~/.config/ferry` each time they run, so one `~/.zshrc` can be shared

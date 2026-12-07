@@ -269,7 +269,7 @@ fi
 # --- 7b. Propagate the front-door key to the host's OWN configs -------------
 # host-reset's step 6 rewires opencode/claude/cline/codex/prime at 127.0.0.1, but resolves
 # the bearer from CLIENT_MASTER_KEY (loaded from client.json), which we archived
-# in step 6 above — so its calls bake the 'local' placeholder. The shipped
+# in step 6 above — so its calls use the 'local' placeholder. The shipped
 # template gates the front door on LITELLM_MASTER_KEY (and host-reset generates
 # one if it is unset), so 'local' would 401 on every local request. Read the key
 # back and re-wire opencode, claude, cline, codex + prime WITH it. Keyless hosts (no

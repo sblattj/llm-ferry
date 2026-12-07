@@ -175,11 +175,11 @@ Two things it deliberately keeps: the `opencode` binary (not ferry's to uninstal
 
 ### The marked blocks in `~/.zshrc`
 
-`ferry env --write`, `ferry opencode --wrappers`, `ferry claude`, `ferry codex`, `client-bootstrap.sh` and `client-cleanup.sh` each edit only the lines between their own markers (`# >>> ferry … >>>` and `# <<< ferry … <<<`), through one helper, `_ferry_rc_edit` (`lib/ferry-rcblock.zsh`; the two scripts carry a copy because they are piped into `zsh`).
+`ferry env --write`, `ferry opencode --wrappers`, `ferry claude`, `ferry codex`, `client-bootstrap.sh` and `client-cleanup.sh` each replace or remove the lines between their own markers (`# >>> ferry … >>>` and `# <<< ferry … <<<`), plus old ferry alias lines that would clash with the wrappers, through one helper, `_ferry_rc_edit` (`lib/ferry-rcblock.zsh`; the two scripts carry a copy because they are piped into `zsh`).
 
-- **Damaged markers change nothing.** With a marker missing, there twice, out of order, or another ferry marker inside the block, ferry leaves the file as it is, names the marker and its line, says how to fix it, and exits non-zero. The two scripts finish their other steps first.
+- **Damaged markers change nothing.** With a marker missing, there twice, out of order, or another ferry marker inside the block, ferry leaves the file as it is, names the marker and its line, says how to fix it, and exits non-zero. The two scripts and `ferry install` finish their other steps first.
 - **Every rewrite keeps a backup** of the old file as `~/.zshrc.ferry.<UTC time>.bak`, mode 0600. It can hold a ferry key. ferry never deletes these. When a device key replaces a master key, the master is blanked in them.
-- **The new file replaces the old one in one step**, with the same mode, and a symlinked `~/.zshrc` stays a symlink. A run that would change nothing writes nothing.
+- **The new file replaces the old one in one step**, with the same mode, and a symlinked `~/.zshrc` stays a symlink. A run that would change nothing writes nothing. The one thing added without a backup is at the end of the file: the `host-code` alias and the `PATH` line, which `client-bootstrap.sh` appends when they are missing.
 
 ## Reading what the clients sent
 

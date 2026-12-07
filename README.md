@@ -201,6 +201,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.56.3: damaged markers in ~/.zshrc never cost you a line](docs/releases/v1.56.3.md)**: with a ferry marker missing, doubled or out of order, ferry leaves `~/.zshrc` as it is and says what to fix; replacing or removing a block keeps a backup (#11).
 - **[v1.56.2: a client update keeps your OpenCode agents, and the goal plugin installs on OpenCode 2](docs/releases/v1.56.2.md)**: `ferry opencode` and `ferry update --client` update only ferry's own agent entries and keep your agents and permission rules (#9); the goal plugin installs on OpenCode 1.x and 2.x (#10).
 - **[v1.56.1: the local lane's idle and start bounds work from secrets.env](docs/releases/v1.56.1.md)**: `FERRY_LOCAL_IDLE_SECS` and `FERRY_LOCAL_START_TIMEOUT` set in `~/.config/ferry/secrets.env` now take effect; v1.56.0 read them only from the shell.
 - **[v1.56.0: the local model loads on demand and unloads when idle](docs/releases/v1.56.0.md)**: `ferry up` starts a small supervisor on `:8092` instead of the ~18 GB Inkling server; the first `local-orch` or `local-sub` request loads it, it stops after `FERRY_LOCAL_IDLE_SECS` (300 s) idle, concurrent first requests share one start, and a failed start is a clear 503 with no cloud fallback.

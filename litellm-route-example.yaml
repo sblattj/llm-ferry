@@ -529,6 +529,37 @@ model_list:
       public: true        # advertised in /v1/models — a lane, not a hop
       id: claude-oauth-haiku
 
+  # =========================================================================
+  # GitHub Copilot subscription lanes (opt-in, commented out)
+  # =========================================================================
+  # Serves lanes from a GitHub Copilot plan. Sign in once on this host:
+  #   ferry auth-copilot login      (device code; or `ferry auth-copilot import`
+  #                                  to reuse a sign-in VS Code / JetBrains saved)
+  #   ferry auth-copilot models     (the exact github_copilot/<id> names your plan offers)
+  # Tokens live 0600 in ~/.config/ferry/copilot. The front's hook
+  # (install_copilot_auth_hook in front/ferry_front.py) hands litellm's
+  # github_copilot provider the short-lived Copilot token, refreshes it before
+  # expiry and after an upstream 401, and never starts a sign-in inside the
+  # server: a signed-out host answers these lanes with a 401 that names the fix.
+  # No api_key: the hook supplies it. Claude models on Copilot also accept
+  # Anthropic /v1/messages traffic (Claude Code) through litellm's passthrough.
+  # Uncomment to use; copy a hop pattern from above if a lane needs a fallback.
+  # - model_name: copilot-gpt
+  #   litellm_params:
+  #     model: github_copilot/gpt-4.1
+  #     timeout: 600
+  #   model_info:
+  #     public: true
+  #     id: github-copilot-gpt
+  #
+  # - model_name: copilot-sonnet
+  #   litellm_params:
+  #     model: github_copilot/claude-sonnet-4.5
+  #     timeout: 600
+  #   model_info:
+  #     public: true
+  #     id: github-copilot-sonnet
+
   # -- Claude-subscription fallback hops: metered Anthropic via OpenRouter ---
   # Same doctrine as the chatgpt lane's OpenRouter hops: upstream-independent
   # of the subscription endpoint, bills only when a hop actually fires. The

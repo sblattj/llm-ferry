@@ -2998,6 +2998,204 @@ def install_claude_oauth_hook(model_info_class=None):
     model_info_class.validate_environment = validate
 
 
+def _copilot_engine():
+    try:
+        import ferry_copilot_auth as engine
+    except Exception:
+        from front import ferry_copilot_auth as engine
+    return engine
+
+
+def copilot_failure_is_401(kwargs) -> bool:
+    """True when a failed call went to a github_copilot deployment and the
+    upstream (or ferry's own auth refusal) answered 401."""
+    if not isinstance(kwargs, dict):
+        return False
+    lp = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
+    provider = kwargs.get("custom_llm_provider") or lp.get("custom_llm_provider")
+    model = str(kwargs.get("model") or lp.get("model") or "")
+    if provider != "github_copilot" and not model.startswith("github_copilot/"):
+        return False
+    exc = kwargs.get("exception")
+    return getattr(exc, "status_code", None) == 401
+
+
+def _install_copilot_401_callback(callbacks=None, logger_base=None):
+    try:
+        if callbacks is None:
+            import litellm
+            callbacks = litellm.callbacks
+        if logger_base is None:
+            from litellm.integrations.custom_logger import CustomLogger
+            logger_base = CustomLogger
+    except Exception:
+        return
+    if any(getattr(c, "_ferry_copilot_401", False) for c in callbacks):
+        return
+
+    class CopilotTokenOn401(logger_base):
+        _ferry_copilot_401 = True
+
+        def log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            if copilot_failure_is_401(kwargs):
+                try:
+                    _copilot_engine().invalidate()
+                except Exception:
+                    pass
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            self.log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    callbacks.append(CopilotTokenOn401())
+
+
+def install_copilot_auth_hook(authenticator_class=None, errors=None, config_classes=None):
+    """Point litellm's github_copilot Authenticator at ferry's token engine (#15).
+
+    litellm's own Authenticator (llms/github_copilot/authenticator.py, 1.99.0)
+    falls back to a device-code sign-in INSIDE the server when no token file
+    exists, writes tokens without 0600, and refreshes only after expiry. Every
+    github_copilot transform (chat, messages, responses, embedding) reaches the
+    credential through get_access_token / get_api_key / get_api_base, so
+    patching those three class methods covers all of them, whichever instance
+    or worker built the config. Signed out, they raise litellm's own
+    GetAPIKeyError / GetAccessTokenError (status 401) naming the fix, which
+    the chat and messages transforms already turn into an AuthenticationError.
+    get_error_class on the Copilot configs is wrapped so an upstream 401 drops
+    the cached Copilot token and the next attempt re-exchanges. Idempotent.
+    """
+    if authenticator_class is None:
+        try:
+            from litellm.llms.github_copilot.authenticator import Authenticator
+            authenticator_class = Authenticator
+        except Exception:
+            return
+    if errors is None:
+        from litellm.llms.github_copilot import common_utils as errors
+    if config_classes is None:
+        config_classes = []
+        for mod, name in (("litellm.llms.github_copilot.chat.transformation", "GithubCopilotConfig"),
+                          ("litellm.llms.github_copilot.messages.transformation",
+                           "GithubCopilotAnthropicMessagesConfig"),
+                          ("litellm.llms.github_copilot.responses.transformation",
+                           "GithubCopilotResponsesAPIConfig")):
+            try:
+                import importlib
+                cls = getattr(importlib.import_module(mod), name, None)
+            except Exception:
+                cls = None
+            if cls is not None:
+                config_classes.append(cls)
+
+    from functools import wraps
+
+    for cls in config_classes:
+        original = getattr(cls, "get_error_class", None)
+        if original is None or getattr(original, "_ferry_copilot", False):
+            continue
+
+        def make(orig):
+            @wraps(orig)
+            def get_error_class(self, error_message, status_code, headers):
+                if status_code == 401:
+                    try:
+                        _copilot_engine().invalidate()
+                    except Exception:
+                        pass
+                return orig(self, error_message, status_code, headers)
+            get_error_class._ferry_copilot = True
+            return get_error_class
+
+        cls.get_error_class = make(original)
+
+    # Chat completions go through the OpenAI SDK (litellm/main.py, the
+    # github_copilot branch before openai_chat_completions.completion), which
+    # never calls get_error_class, so an upstream 401 there is seen only by
+    # litellm's failure callbacks. Register one (once) that drops the token.
+    _install_copilot_401_callback()
+
+    # The chat config resolves the key inside _get_openai_compatible_provider_info,
+    # which litellm.get_llm_provider() calls when the Router CREATES a deployment
+    # (router.py _create_deployment) and on many request paths only to infer the
+    # provider. Raising there drops the lane at startup until a reload, so a
+    # signed-out host returns key None there, and the refusal moves to
+    # validate_environment, the step that sends the credential (stock litellm
+    # swallows GetAPIKeyError there and would send an unauthenticated request).
+    for cls in config_classes:
+        if not hasattr(cls, "_get_openai_compatible_provider_info"):
+            continue
+        if getattr(cls._get_openai_compatible_provider_info, "_ferry_copilot", False):
+            continue
+
+        def provider_info(self, model, api_base, api_key, custom_llm_provider):
+            base = (api_base or self.authenticator.get_api_base()
+                    or os.environ.get("GITHUB_COPILOT_API_BASE") or "https://api.githubcopilot.com")
+            try:
+                key = self.authenticator.get_api_key()
+            except errors.GetAPIKeyError:
+                key = None
+            return base, key, custom_llm_provider
+
+        def make_validate(orig):
+            @wraps(orig)
+            def validate_environment(self, headers, model, messages, optional_params,
+                                     litellm_params, api_key=None, api_base=None):
+                try:
+                    self.authenticator.get_api_key()
+                except errors.GetAPIKeyError as e:
+                    from litellm.exceptions import AuthenticationError
+                    raise AuthenticationError(model=model, llm_provider="github_copilot",
+                                              message=str(e))
+                return orig(self, headers, model, messages, optional_params, litellm_params,
+                            api_key=api_key, api_base=api_base)
+            validate_environment._ferry_copilot = True
+            return validate_environment
+
+        provider_info._ferry_copilot = True
+        cls._get_openai_compatible_provider_info = provider_info
+        cls.validate_environment = make_validate(cls.validate_environment)
+
+    if getattr(authenticator_class.get_api_key, "_ferry_copilot", False):
+        return
+
+    def no_token_dir(self):
+        return None
+
+    def get_access_token(self):
+        engine = _copilot_engine()
+        token = engine.read_github_token()
+        if not token:
+            raise errors.GetAccessTokenError(
+                message="GitHub Copilot is not signed in on this host; " + engine.LOGIN_HINT,
+                status_code=401)
+        return token
+
+    def get_api_key(self):
+        engine = _copilot_engine()
+        try:
+            return engine.ensure_copilot_token()["token"]
+        except engine.NotSignedIn as e:
+            raise errors.GetAPIKeyError(message=str(e), status_code=401)
+        except engine.CopilotAuthError as e:
+            raise errors.GetAPIKeyError(message=str(e), status_code=e.status or 503)
+
+    def get_api_base(self):
+        engine = _copilot_engine()
+        if engine.read_github_token() is None and not os.environ.get("FERRY_COPILOT_API_BASE"):
+            return None
+        return engine.copilot_api_base()
+
+    def login(self):
+        engine = _copilot_engine()
+        raise errors.GetAccessTokenError(
+            message="ferry never signs in from the server; " + engine.LOGIN_HINT, status_code=401)
+
+    for name, fn in (("_ensure_token_dir", no_token_dir), ("get_access_token", get_access_token),
+                     ("get_api_key", get_api_key), ("get_api_base", get_api_base), ("_login", login)):
+        fn._ferry_copilot = True
+        setattr(authenticator_class, name, fn)
+
+
 def install_chatgpt_system_compat(config_class=None):
     """Preserve system prompts as developer messages on ChatGPT Responses.
 
@@ -3415,6 +3613,7 @@ def build_app(litellm_app=None):
 
     install_chatgpt_system_compat()
     install_claude_oauth_hook()
+    install_copilot_auth_hook()
     install_zai_tool_compat()
     install_fleet_policy_hook()
     install_gemini_stream_usage_hook()

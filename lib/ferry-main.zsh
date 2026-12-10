@@ -90,6 +90,7 @@ case "$COMMAND" in
   opencode)      cmd_opencode "$@" ;;
   claude)        cmd_claude "$@" ;;
   auth-claude)   cmd_auth_claude "$@" ;;
+  auth-copilot)  cmd_auth_copilot "$@" ;;
   cline)         cmd_cline "$@" ;;
   codex)         cmd_codex "$@" ;;
   prime)         cmd_prime "$@" ;;

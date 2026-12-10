@@ -1483,5 +1483,7 @@ PYEOF
     local offered_count=$(python3 -c "import json; print(len(json.load(open('$offered_file'))))" 2>/dev/null || echo "?")
     echo ">>> Offered files: $offered_count  ($offered_file)"
   fi
+  # GitHub Copilot provider sign-in; silent unless this host uses it.
+  (( $+functions[_ferry_copilot_status_line] )) && _ferry_copilot_status_line "${FERRY_ROUTE_CONFIG:-$DEFAULT_ROUTE_CONFIG}"
   echo "================================================================="
 }

@@ -125,6 +125,8 @@ Commands:
                         ferry claude [--host H] [--port P] [--wrappers]
   auth-claude        [Dual] Claude Pro/Max subscription OAuth (browser PKCE)
                         ferry auth-claude login | status | refresh | logout [--force]
+  auth-copilot       [Host] GitHub Copilot subscription sign-in for github_copilot/* lanes
+                        ferry auth-copilot login | import | status | refresh | models | logout
   cline              [Dual] Point Cline (VS Code) at this ferry host: writes
                        the ~/.cline provider config (openai-compatible lane)
                         ferry cline [--host H] [--port P] [--key K] [--model LANE] [--data-dir DIR] [--keep N]

@@ -55,6 +55,9 @@ Both client dialects work:
 - Anthropic Messages (`/v1/messages`) for Claude models, which litellm passes
   straight to Copilot's own Messages endpoint. This is the path Claude Code uses.
 
+Embedding lanes (`github_copilot/text-embedding-3-small`, `mode: embedding`)
+and `/v1/responses` go through the same sign-in handling.
+
 ## How it works
 
 Copilot uses two tokens:
@@ -72,16 +75,30 @@ Copilot uses two tokens:
 
 - Each request gets the cached Copilot token, exchanged again a minute before
   GitHub's suggested refresh time. Concurrent requests share one exchange (file lock).
-- A 401 from Copilot drops the cached token, so the next request exchanges again.
+- If GitHub is down or slow at refresh time (network error, 5xx, 429), the
+  cached token keeps serving while it has at least 30 seconds left. After a
+  failed exchange, the server waits 30 seconds before trying GitHub again, so
+  an outage costs one slow request, not every request (the exchange times out
+  after 10 seconds).
+- Errors keep their meaning: signed out or the sign-in rejected is a 401, no
+  Copilot seat on the account is a 403, GitHub failing is a 5xx (GitHub's own
+  status, or 503 when it cannot be reached).
+- A 401 from Copilot drops the cached token, so a following request exchanges
+  again. litellm's router may cool a lane down for a few seconds after a 401
+  (its `disable_cooldowns` setting turns that off), so the retry that recovers
+  is the first one after the cooldown, not necessarily the very next one.
 - The API host comes from the exchange, so business and enterprise accounts
   reach the right endpoint without configuration.
 - A signed-out host answers Copilot lanes with a **401 that names the fix**
   (`ferry auth-copilot login`). Stock litellm would start a device-code sign-in
   inside the server and hold the request for minutes; ferry never does.
-- Signing in takes effect on the next request; no reload needed.
+- Signing in takes effect on the next request; no reload needed. Signing out
+  (`logout`) or signing in as someone else stops the old Copilot token at
+  once: the cache is tied to the GitHub token it came from.
 
 `ferry status` on the host shows one Copilot line when the host uses it (a
-token dir exists, or the config has an uncommented `github_copilot/` lane).
+saved GitHub token exists, or the config has an uncommented `github_copilot/`
+lane).
 
 ## Environment knobs
 
@@ -89,6 +106,7 @@ token dir exists, or the config has an uncommented `github_copilot/` lane).
 |---|---|---|
 | `FERRY_COPILOT_DIR` | `~/.config/ferry/copilot` | where the tokens live |
 | `FERRY_COPILOT_API_BASE` | from the token exchange | force a Copilot API host |
+| `GITHUB_COPILOT_API_BASE` | (litellm's own) | used only while signed out; signed in, the exchange's host wins (use `FERRY_COPILOT_API_BASE` to override) |
 | `FERRY_COPILOT_GITHUB_URL` / `FERRY_COPILOT_GITHUB_API` | `https://github.com` / `https://api.github.com` | GitHub hosts (tests point these at a stub) |
 
 ## Fine print

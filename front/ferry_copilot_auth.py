@@ -22,7 +22,7 @@ Copilot editor client use (reimplemented here, no code copied):
   1. Device-code OAuth (RFC 8628) against github.com with the Copilot editor
      app's client id and scope read:user -> a long-lived GitHub token.
   2. GET api.github.com/copilot_internal/v2/token with `authorization: token
-     <github token>` -> a short-lived Copilot token (~30 min) plus
+     <github token>` -> a short-lived Copilot token (~25 min) plus
      `refresh_in`, `expires_at` and `endpoints.api` (the tenant's API base).
   3. Chat calls go to <endpoints.api> with `Authorization: Bearer <copilot
      token>` and editor headers. litellm builds those; this module builds the
@@ -48,6 +48,7 @@ foreground of whoever typed it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -73,6 +74,16 @@ API_VERSION = "2025-04-01"
 # Refresh this many seconds before refresh_in / expires_at says to.
 REFRESH_MARGIN = 60
 HTTP_TIMEOUT = 20
+# The token exchange runs inside the server's request path; keep it short.
+EXCHANGE_TIMEOUT = 10
+# When an exchange fails for a reason that is not GitHub refusing the sign-in
+# (network, 5xx, 429), keep serving the cached Copilot token while it has at
+# least this many seconds left: refresh starts minutes before expiry so a
+# blip there costs nothing.
+STALE_FLOOR = 30
+# After a failed exchange, do not try again for this long: requests fail (or
+# use the cached token) at once instead of each waiting on GitHub.
+FAILURE_BACKOFF = 30
 
 GITHUB_TOKEN_FILE = "github-token"
 ACCOUNT_FILE = "account.json"
@@ -112,8 +123,11 @@ def _github_api() -> str:
 
 
 def _ensure_dir(d: str) -> None:
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    os.chmod(d, 0o700)
+    # 0700 only on a dir this creates: a FERRY_COPILOT_DIR the user points at
+    # an existing directory keeps its mode (the token files are 0600 anyway).
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
 
 
 def _write_private(path: str, text: str) -> None:
@@ -123,6 +137,8 @@ def _write_private(path: str, text: str) -> None:
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
@@ -179,23 +195,38 @@ def save_github_token(token: str, d: str | None = None, *, login: str | None = N
                       source: str = "login") -> None:
     d = _dir(d)
     _ensure_dir(d)
-    _write_private(os.path.join(d, GITHUB_TOKEN_FILE), token.strip() + "\n")
-    _write_private(os.path.join(d, ACCOUNT_FILE), json.dumps(
-        {"login": login, "source": source, "saved_at": int(time.time())}) + "\n")
-    # A new GitHub token makes any cached Copilot token belong to someone else.
+    # Under the lock, so an exchange already running in a server worker cannot
+    # write its (old account's) Copilot token back after this. The cache also
+    # records which GitHub token it came from, so a stale one is never served.
+    with _Lock(d):
+        _write_private(os.path.join(d, GITHUB_TOKEN_FILE), token.strip() + "\n")
+        _write_private(os.path.join(d, ACCOUNT_FILE), json.dumps(
+            {"login": login, "source": source, "saved_at": int(time.time())}) + "\n")
+        _unlink(os.path.join(d, COPILOT_TOKEN_FILE))
+    _forget_failures(d)
+
+
+def _unlink(path: str) -> None:
     try:
-        os.unlink(os.path.join(d, COPILOT_TOKEN_FILE))
+        os.unlink(path)
     except OSError:
         pass
 
 
+def _gh_id(github_token: str) -> str:
+    """A short one-way tag of the GitHub token, so the Copilot token cache can
+    tell which sign-in it belongs to without holding the token itself."""
+    return hashlib.sha256(github_token.encode()).hexdigest()[:16]
+
+
 # --- HTTP --------------------------------------------------------------------
 
-def _http(method: str, url: str, headers: dict, body: dict | None = None) -> tuple[int, dict]:
+def _http(method: str, url: str, headers: dict, body: dict | None = None,
+          timeout: float = HTTP_TIMEOUT) -> tuple[int, dict]:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
             status = r.status
     except urllib.error.HTTPError as e:
@@ -319,11 +350,14 @@ def import_token(d: str | None = None, *, home: str | None = None) -> str:
 
 def logout(d: str | None = None) -> None:
     d = _dir(d)
-    for name in (GITHUB_TOKEN_FILE, ACCOUNT_FILE, COPILOT_TOKEN_FILE, LOCK_FILE):
-        try:
-            os.unlink(os.path.join(d, name))
-        except OSError:
-            pass
+    if not os.path.isdir(d):
+        return
+    # Under the lock (an in-flight exchange cannot write a token back after
+    # this); .lock itself stays, since a worker may hold it right now.
+    with _Lock(d):
+        for name in (GITHUB_TOKEN_FILE, ACCOUNT_FILE, COPILOT_TOKEN_FILE):
+            _unlink(os.path.join(d, name))
+    _forget_failures(d)
 
 
 # --- the Copilot token -------------------------------------------------------
@@ -340,7 +374,8 @@ def _due(info: dict | None, now: float) -> bool:
 
 
 def _exchange(github_token: str) -> dict:
-    status, doc = _http("GET", _github_api() + "/copilot_internal/v2/token", _github_headers(github_token))
+    status, doc = _http("GET", _github_api() + "/copilot_internal/v2/token", _github_headers(github_token),
+                        timeout=EXCHANGE_TIMEOUT)
     if status == 200 and doc.get("token"):
         return doc
     if status == 401:
@@ -350,48 +385,115 @@ def _exchange(github_token: str) -> dict:
     raise CopilotAuthError("Copilot token exchange failed (HTTP %d)" % status, status)
 
 
+# (dir, GitHub token tag) -> (retry_after, CopilotAuthError): the last failed
+# exchange, per process. A new sign-in has a new tag, so it is tried at once.
+_FAILURES: dict = {}
+
+
+def _forget_failures(d: str) -> None:
+    for key in [k for k in _FAILURES if k[0] == d]:
+        _FAILURES.pop(key, None)
+
+
+def _still_usable(info: dict | None, now: float) -> bool:
+    return bool(info and info.get("token") and now < float(info.get("expires_at") or 0) - STALE_FLOOR)
+
+
+def _soft_failure(err: "CopilotAuthError") -> bool:
+    """A failure that says nothing about the sign-in itself: GitHub was not
+    reachable, overloaded or rate limiting. 401/403/404 are GitHub refusing it."""
+    return err.status == 0 or err.status == 429 or err.status >= 500
+
+
+def _cache_for(d: str, gh: str) -> dict | None:
+    info = _read_json(os.path.join(d, COPILOT_TOKEN_FILE))
+    if info and info.get("gh") == _gh_id(gh):
+        return info
+    return None   # missing, or cached for a GitHub token that is gone or replaced
+
+
+def cached_copilot_token(d: str | None = None, *, now: float | None = None) -> dict | None:
+    """The cached Copilot token if it is still usable; never touches the network."""
+    d = _dir(d)
+    gh = read_github_token(d)
+    if not gh:
+        return None
+    info = _cache_for(d, gh)
+    return info if _still_usable(info, time.time() if now is None else now) else None
+
+
 def ensure_copilot_token(d: str | None = None, *, force: bool = False, now: float | None = None) -> dict:
     """A Copilot token that is good for at least REFRESH_MARGIN more seconds.
 
     Raises NotSignedIn (no network call) when nobody signed in, and
-    CopilotAuthError when GitHub refuses the exchange."""
+    CopilotAuthError when GitHub refuses the exchange. When the exchange
+    fails softly (network, 5xx, 429) the cached token is returned while it has
+    STALE_FLOOR seconds left, and for FAILURE_BACKOFF seconds after a failure
+    no new exchange is tried."""
     d = _dir(d)
     path = os.path.join(d, COPILOT_TOKEN_FILE)
     t = time.time() if now is None else now
-    info = _read_json(path)
-    if not force and not _due(info, t):
-        return info
     gh = read_github_token(d)
     if not gh:
         raise NotSignedIn("GitHub Copilot is not signed in; " + LOGIN_HINT)
+    info = _cache_for(d, gh)
+    if not force and not _due(info, t):
+        return info
+    failed = _FAILURES.get((d, _gh_id(gh)))
+    if not force and failed and t < failed[0]:
+        if _soft_failure(failed[1]) and _still_usable(info, t):
+            return info
+        raise CopilotAuthError(str(failed[1]), failed[1].status)
     with _Lock(d):
-        info = _read_json(path)   # another worker may have refreshed meanwhile
+        gh = read_github_token(d)   # logout or a new sign-in may have landed meanwhile
+        if not gh:
+            raise NotSignedIn("GitHub Copilot is not signed in; " + LOGIN_HINT)
+        info = _cache_for(d, gh)    # another worker may have refreshed meanwhile
         if not force and not _due(info, t):
             return info
-        doc = _exchange(gh)
+        try:
+            doc = _exchange(gh)
+        except CopilotAuthError as e:
+            _FAILURES[(d, _gh_id(gh))] = (t + FAILURE_BACKOFF, e)
+            if not force and _soft_failure(e) and _still_usable(info, t):
+                return info
+            raise
+        _FAILURES.pop((d, _gh_id(gh)), None)
         fetched = int(time.time() if now is None else now)
         info = {"token": doc["token"], "fetched_at": fetched,
                 "expires_at": int(doc.get("expires_at") or fetched + 1500),
                 "refresh_in": int(doc.get("refresh_in") or 0),
                 "endpoints": doc.get("endpoints") if isinstance(doc.get("endpoints"), dict) else {},
-                "sku": doc.get("sku"), "chat_enabled": doc.get("chat_enabled")}
+                "sku": doc.get("sku"), "chat_enabled": doc.get("chat_enabled"),
+                "gh": _gh_id(gh)}
         _write_private(path, json.dumps(info) + "\n")
         return info
 
 
-def invalidate(d: str | None = None) -> None:
-    """Drop the cached Copilot token (the upstream said 401): next use re-exchanges."""
-    try:
-        os.unlink(os.path.join(_dir(d), COPILOT_TOKEN_FILE))
-    except OSError:
-        pass
+def invalidate(d: str | None = None, token: str | None = None) -> None:
+    """Drop the cached Copilot token (the upstream said 401): next use re-exchanges.
+
+    With `token`, only when the cache still holds that token: a late 401 for a
+    request sent with an older token must not throw away a fresh one."""
+    d = _dir(d)
+    if not os.path.isdir(d):
+        return
+    with _Lock(d):
+        path = os.path.join(d, COPILOT_TOKEN_FILE)
+        if token is not None:
+            info = _read_json(path) or {}
+            if info.get("token") != token:
+                return
+        _unlink(path)
 
 
 def copilot_api_base(d: str | None = None) -> str:
     env = os.environ.get("FERRY_COPILOT_API_BASE")
     if env:
         return env.rstrip("/")
-    info = _read_json(os.path.join(_dir(d), COPILOT_TOKEN_FILE)) or {}
+    d = _dir(d)
+    gh = read_github_token(d)
+    info = (_cache_for(d, gh) if gh else None) or {}
     api = (info.get("endpoints") or {}).get("api")
     return (api or DEFAULT_COPILOT_API).rstrip("/")
 
@@ -418,8 +520,9 @@ def status(d: str | None = None, *, now: float | None = None) -> dict:
     d = _dir(d)
     t = time.time() if now is None else now
     acct = _read_json(os.path.join(d, ACCOUNT_FILE)) or {}
-    info = _read_json(os.path.join(d, COPILOT_TOKEN_FILE)) or {}
-    signed_in = read_github_token(d) is not None
+    gh = read_github_token(d)
+    signed_in = gh is not None
+    info = (_cache_for(d, gh) if gh else None) or {}
     expires = info.get("expires_at")
     return {
         "signed_in": signed_in,

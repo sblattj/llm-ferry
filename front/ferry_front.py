@@ -2999,11 +2999,7 @@ def install_claude_oauth_hook(model_info_class=None):
 
 
 def _copilot_engine():
-    try:
-        import ferry_copilot_auth as engine
-    except Exception:
-        from front import ferry_copilot_auth as engine
-    return engine
+    return _front_sibling("ferry_copilot_auth")
 
 
 def copilot_failure_is_401(kwargs) -> bool:
@@ -3018,6 +3014,16 @@ def copilot_failure_is_401(kwargs) -> bool:
         return False
     exc = kwargs.get("exception")
     return getattr(exc, "status_code", None) == 401
+
+
+def _copilot_rejected_token(kwargs):
+    """The Copilot token the failed call carried, when litellm recorded it, so
+    invalidate() leaves a newer token alone. None = unknown (drop the cache)."""
+    lp = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
+    for tok in (kwargs.get("api_key"), lp.get("api_key")):
+        if isinstance(tok, str) and tok:
+            return tok
+    return None
 
 
 def _install_copilot_401_callback(callbacks=None, logger_base=None):
@@ -3039,7 +3045,7 @@ def _install_copilot_401_callback(callbacks=None, logger_base=None):
         def log_failure_event(self, kwargs, response_obj, start_time, end_time):
             if copilot_failure_is_401(kwargs):
                 try:
-                    _copilot_engine().invalidate()
+                    _copilot_engine().invalidate(token=_copilot_rejected_token(kwargs))
                 except Exception:
                     pass
 
@@ -3049,7 +3055,26 @@ def _install_copilot_401_callback(callbacks=None, logger_base=None):
     callbacks.append(CopilotTokenOn401())
 
 
-def install_copilot_auth_hook(authenticator_class=None, errors=None, config_classes=None):
+def _copilot_auth_exception(e, model):
+    """litellm exception for a refused Copilot credential, keeping its status:
+    401 not signed in / sign-in rejected, 403 no Copilot seat, else 503
+    (GitHub unreachable or failing). Clients and the router's cooldown treat
+    those differently, so a GitHub outage must not read as "sign in again"."""
+    import httpx
+    from litellm.exceptions import (AuthenticationError, PermissionDeniedError,
+                                    ServiceUnavailableError)
+    status = getattr(e, "status_code", None) or 401
+    msg = str(e)
+    if status == 401:
+        return AuthenticationError(message=msg, llm_provider="github_copilot", model=model)
+    if status in (403, 404):
+        resp = httpx.Response(403, request=httpx.Request("POST", "https://api.githubcopilot.com"))
+        return PermissionDeniedError(message=msg, llm_provider="github_copilot", model=model, response=resp)
+    return ServiceUnavailableError(message=msg, llm_provider="github_copilot", model=model)
+
+
+def install_copilot_auth_hook(authenticator_class=None, errors=None, config_classes=None,
+                              callbacks=None):
     """Point litellm's github_copilot Authenticator at ferry's token engine (#15).
 
     litellm's own Authenticator (llms/github_copilot/authenticator.py, 1.99.0)
@@ -3057,12 +3082,18 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
     exists, writes tokens without 0600, and refreshes only after expiry. Every
     github_copilot transform (chat, messages, responses, embedding) reaches the
     credential through get_access_token / get_api_key / get_api_base, so
-    patching those three class methods covers all of them, whichever instance
-    or worker built the config. Signed out, they raise litellm's own
-    GetAPIKeyError / GetAccessTokenError (status 401) naming the fix, which
-    the chat and messages transforms already turn into an AuthenticationError.
-    get_error_class on the Copilot configs is wrapped so an upstream 401 drops
-    the cached Copilot token and the next attempt re-exchanges. Idempotent.
+    patching those class methods covers all of them, whichever instance or
+    worker built the config. Signed out, they raise litellm's own
+    GetAPIKeyError / GetAccessTokenError (status 401) naming the fix; the chat
+    path (litellm/main.py, the github_copilot branch, which calls
+    Authenticator().get_api_key() before the request) and the messages,
+    responses and embedding transforms turn that into an AuthenticationError.
+    An upstream 401 drops the cached Copilot token (get_error_class wrap for
+    the httpx-based transforms, a failure callback for the OpenAI-SDK chat
+    path) and the next attempt re-exchanges. Idempotent.
+
+    `config_classes` and `callbacks` default to litellm's real Copilot configs
+    and litellm.callbacks; tests pass [] to keep a fake run off them.
     """
     if authenticator_class is None:
         try:
@@ -3078,7 +3109,9 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
                           ("litellm.llms.github_copilot.messages.transformation",
                            "GithubCopilotAnthropicMessagesConfig"),
                           ("litellm.llms.github_copilot.responses.transformation",
-                           "GithubCopilotResponsesAPIConfig")):
+                           "GithubCopilotResponsesAPIConfig"),
+                          ("litellm.llms.github_copilot.embedding.transformation",
+                           "GithubCopilotEmbeddingConfig")):
             try:
                 import importlib
                 cls = getattr(importlib.import_module(mod), name, None)
@@ -3112,15 +3145,17 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
     # github_copilot branch before openai_chat_completions.completion), which
     # never calls get_error_class, so an upstream 401 there is seen only by
     # litellm's failure callbacks. Register one (once) that drops the token.
-    _install_copilot_401_callback()
+    _install_copilot_401_callback(callbacks)
 
     # The chat config resolves the key inside _get_openai_compatible_provider_info,
     # which litellm.get_llm_provider() calls when the Router CREATES a deployment
     # (router.py _create_deployment) and on many request paths only to infer the
     # provider. Raising there drops the lane at startup until a reload, so a
-    # signed-out host returns key None there, and the refusal moves to
-    # validate_environment, the step that sends the credential (stock litellm
-    # swallows GetAPIKeyError there and would send an unauthenticated request).
+    # signed-out host returns key None there. The request itself is refused
+    # by main.py's own Authenticator().get_api_key() call (the default path)
+    # or, behind EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER, by the
+    # validate_environment wrapper below (stock litellm swallows
+    # GetAPIKeyError there and would send an unauthenticated request).
     for cls in config_classes:
         if not hasattr(cls, "_get_openai_compatible_provider_info"):
             continue
@@ -3143,9 +3178,7 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
                 try:
                     self.authenticator.get_api_key()
                 except errors.GetAPIKeyError as e:
-                    from litellm.exceptions import AuthenticationError
-                    raise AuthenticationError(model=model, llm_provider="github_copilot",
-                                              message=str(e))
+                    raise _copilot_auth_exception(e, model)
                 return orig(self, headers, model, messages, optional_params, litellm_params,
                             api_key=api_key, api_base=api_base)
             validate_environment._ferry_copilot = True
@@ -3178,11 +3211,27 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
             raise errors.GetAPIKeyError(message=str(e), status_code=401)
         except engine.CopilotAuthError as e:
             raise errors.GetAPIKeyError(message=str(e), status_code=e.status or 503)
+        except OSError as e:
+            # Token dir removed mid-call, disk full, permissions: a clean 503,
+            # never a raw traceback out of get_llm_provider at startup.
+            raise errors.GetAPIKeyError(
+                message="GitHub Copilot token store unusable: %s" % e.__class__.__name__,
+                status_code=503)
 
     def get_api_base(self):
         engine = _copilot_engine()
-        if engine.read_github_token() is None and not os.environ.get("FERRY_COPILOT_API_BASE"):
+        if os.environ.get("FERRY_COPILOT_API_BASE"):
+            return engine.copilot_api_base()
+        if engine.read_github_token() is None:
             return None
+        if engine.cached_copilot_token() is None:
+            # The API host comes from the exchange (business and enterprise
+            # plans differ); fetch it now rather than fall back to the
+            # individual-plan host. Errors surface from get_api_key.
+            try:
+                engine.ensure_copilot_token()
+            except Exception:
+                pass
         return engine.copilot_api_base()
 
     def login(self):

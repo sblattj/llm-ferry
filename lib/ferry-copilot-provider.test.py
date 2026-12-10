@@ -183,7 +183,20 @@ class Stub:
                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                                    "usage": {"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}})
                     return self._sse(["data: %s\n\n" % json.dumps(c) for c in chunks] + ["data: [DONE]\n\n"])
+                if self.path == "/embeddings":
+                    if stub.chat_status != 200:
+                        return self._json(stub.chat_status, {"error": {"message": "unauthorized"}})
+                    inputs = body.get("input")
+                    inputs = inputs if isinstance(inputs, list) else [inputs]
+                    return self._json(200, {"object": "list", "model": body.get("model", "?"),
+                                            "data": [{"object": "embedding", "index": i,
+                                                      "embedding": [0.1, 0.2, 0.3]}
+                                                     for i, _ in enumerate(inputs)],
+                                            "usage": {"prompt_tokens": 2, "total_tokens": 2}})
                 if self.path == "/v1/messages":
+                    if stub.chat_status != 200:
+                        return self._json(stub.chat_status, {"type": "error", "error": {
+                            "type": "authentication_error", "message": "unauthorized"}})
                     model = body.get("model", "?")
                     ev = [
                         ("message_start", {"type": "message_start", "message": {
@@ -337,6 +350,111 @@ class TestExchangeAndRefresh(EngineCase):
         self.assertEqual(cm.exception.status, 403)
 
 
+class TestOutagesAndRaces(EngineCase):
+    """Review findings: a GitHub blip must not cost a still-valid token, an
+    outage must not make every request wait on GitHub, and sign-out or a new
+    account must never leave the old account's Copilot token usable."""
+
+    def test_soft_failure_in_the_refresh_window_keeps_the_valid_token(self):
+        self.sign_in()
+        first = self.A.ensure_copilot_token(self.cdir)
+        self.stub.exchange_status = 503
+        # 1150s in: due for refresh (refresh_in 1200 - 60), but 350s from expiry.
+        got = self.A.ensure_copilot_token(self.cdir, now=first["fetched_at"] + 1150)
+        self.assertEqual(got["token"], first["token"])
+        self.assertEqual(self.stub.exchanges, 2, "the refresh was attempted")
+
+    def test_hard_failure_in_the_refresh_window_still_raises(self):
+        # control for the test above: GitHub refusing the sign-in (401) is not
+        # a blip, the cached token is not served past it.
+        self.sign_in()
+        first = self.A.ensure_copilot_token(self.cdir)
+        self.stub.exchange_status = 401
+        with self.assertRaises(self.A.CopilotAuthError) as cm:
+            self.A.ensure_copilot_token(self.cdir, now=first["fetched_at"] + 1150)
+        self.assertEqual(cm.exception.status, 401)
+
+    def test_soft_failure_past_the_floor_raises(self):
+        self.sign_in()
+        first = self.A.ensure_copilot_token(self.cdir)
+        self.stub.exchange_status = 503
+        with self.assertRaises(self.A.CopilotAuthError) as cm:
+            self.A.ensure_copilot_token(self.cdir, now=first["expires_at"] - 5)
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_a_failure_backs_off_without_network(self):
+        self.sign_in()
+        self.stub.exchange_status = 503
+        t = time.time()
+        with self.assertRaises(self.A.CopilotAuthError):
+            self.A.ensure_copilot_token(self.cdir, now=t)
+        self.assertEqual(self.stub.exchanges, 1)
+        with self.assertRaises(self.A.CopilotAuthError) as cm:
+            self.A.ensure_copilot_token(self.cdir, now=t + 5)
+        self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(self.stub.exchanges, 1, "a request inside the backoff went to GitHub")
+        self.stub.exchange_status = 200
+        self.A.ensure_copilot_token(self.cdir, now=t + self.A.FAILURE_BACKOFF + 1)
+        self.assertEqual(self.stub.exchanges, 2, "after the backoff the exchange is tried again")
+
+    def test_a_new_sign_in_skips_the_backoff(self):
+        self.sign_in()
+        self.stub.exchange_status = 401
+        with self.assertRaises(self.A.CopilotAuthError):
+            self.A.ensure_copilot_token(self.cdir)
+        self.stub.exchange_status = 200
+        self.A.save_github_token("gho_" + "b" * 36, self.cdir, login="octocat", source="test")
+        self.A.ensure_copilot_token(self.cdir)
+        self.assertEqual(self.stub.exchanges, 2)
+
+    def test_cache_from_another_github_token_is_never_served(self):
+        self.sign_in()
+        self.A.ensure_copilot_token(self.cdir)
+        # The GitHub token file replaced behind the engine's back (a restore,
+        # another tool): the cached Copilot token belongs to the old one.
+        with open(os.path.join(self.cdir, "github-token"), "w") as f:
+            f.write("gho_" + "c" * 36 + "\n")
+        self.A.ensure_copilot_token(self.cdir)
+        self.assertEqual(self.stub.exchanges, 2)
+        with open(os.path.join(self.cdir, "copilot-token.json")) as f:
+            self.assertEqual(json.load(f)["gh"], self.A._gh_id("gho_" + "c" * 36))
+
+    def test_after_logout_no_token_is_served(self):
+        self.sign_in()
+        self.A.ensure_copilot_token(self.cdir)
+        self.A.logout(self.cdir)
+        self.assertIsNone(self.A.cached_copilot_token(self.cdir))
+        with self.assertRaises(self.A.NotSignedIn):
+            self.A.ensure_copilot_token(self.cdir)
+
+    def test_invalidate_with_an_older_token_keeps_the_new_one(self):
+        self.sign_in()
+        cur = self.A.ensure_copilot_token(self.cdir)["token"]
+        self.A.invalidate(self.cdir, token="tid=an-older-token")
+        self.assertEqual(self.A.cached_copilot_token(self.cdir)["token"], cur)
+        self.A.invalidate(self.cdir, token=cur)
+        self.assertIsNone(self.A.cached_copilot_token(self.cdir))
+
+    def test_concurrent_cold_start_exchanges_once(self):
+        self.sign_in()
+        errors, tokens = [], []
+
+        def worker():
+            try:
+                tokens.append(self.A.ensure_copilot_token(self.cdir)["token"])
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(tokens)), 1, tokens)
+        self.assertEqual(self.stub.exchanges, 1)
+
+
 class TestModelsStatusImport(EngineCase):
     def test_models_lists_chat_models_with_copilot_headers(self):
         self.sign_in()
@@ -386,7 +504,8 @@ class TestModelsStatusImport(EngineCase):
         self.A.ensure_copilot_token(self.cdir)
         self.A.logout(self.cdir)
         self.assertFalse(self.A.status(self.cdir)["signed_in"])
-        self.assertEqual(sorted(os.listdir(self.cdir)), [])
+        # .lock stays: a server worker may hold it while logout runs.
+        self.assertEqual(sorted(os.listdir(self.cdir)), [".lock"])
 
 
 class TestEngineCli(EngineCase):
@@ -456,7 +575,11 @@ class TestHookOnFakeAuthenticator(EngineCase):
         import ferry_front as FF
         self.FF = FF
         self.cls = type("Auth", (_FakeAuthenticator,), {})
-        FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors)
+        # config_classes / callbacks: keep this fake run off litellm's real
+        # Copilot configs and litellm.callbacks (other tests share them).
+        self.callbacks = []
+        FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors, config_classes=[],
+                                     callbacks=self.callbacks)
 
     def test_signed_out_raises_401_and_never_logs_in(self):
         a = self.cls()
@@ -477,7 +600,8 @@ class TestHookOnFakeAuthenticator(EngineCase):
 
     def test_install_is_idempotent(self):
         first = self.cls.get_api_key
-        self.FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors)
+        self.FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors, config_classes=[],
+                                          callbacks=self.callbacks)
         self.assertIs(self.cls.get_api_key, first)
 
     def test_upstream_401_invalidates_cached_token(self):
@@ -488,13 +612,138 @@ class TestHookOnFakeAuthenticator(EngineCase):
             def get_error_class(self, error_message, status_code, headers):
                 return ("err", status_code)
 
-        self.FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors, config_classes=[Cfg])
+        self.FF.install_copilot_auth_hook(self.cls, errors=_FakeErrors, config_classes=[Cfg],
+                                          callbacks=self.callbacks)
         Cfg().get_error_class("unauthorized", 401, {})
         self.cls().get_api_key()
         self.assertEqual(self.stub.exchanges, 2)
         Cfg().get_error_class("rate", 429, {})
         self.cls().get_api_key()
         self.assertEqual(self.stub.exchanges, 2, "only a 401 drops the token")
+
+
+    def test_store_errors_are_a_clean_503(self):
+        self.sign_in()
+        real = self.A.ensure_copilot_token
+
+        def broken(*a, **k):
+            raise PermissionError(13, "Permission denied")
+
+        self.A.ensure_copilot_token = broken
+        try:
+            with self.assertRaises(_FakeErrors.GetAPIKeyError) as cm:
+                self.cls().get_api_key()
+        finally:
+            self.A.ensure_copilot_token = real
+        self.assertEqual(cm.exception.status_code, 503)
+
+    def test_api_base_fetches_the_plan_host_when_nothing_is_cached(self):
+        self.sign_in()
+        self.assertEqual(self.cls().get_api_base(), self.stub.base)
+        self.assertEqual(self.stub.exchanges, 1)
+
+    def test_exchange_errors_keep_their_status(self):
+        self.sign_in()
+        self.stub.exchange_status = 403
+        with self.assertRaises(_FakeErrors.GetAPIKeyError) as cm:
+            self.cls().get_api_key()
+        self.assertEqual(cm.exception.status_code, 403)
+
+    def test_copilot_failure_is_401(self):
+        exc = type("E", (Exception,), {"status_code": 401})()
+        self.assertTrue(self.FF.copilot_failure_is_401(
+            {"custom_llm_provider": "github_copilot", "exception": exc}))
+        self.assertTrue(self.FF.copilot_failure_is_401(
+            {"litellm_params": {"model": "github_copilot/gpt-4.1"}, "exception": exc}))
+        self.assertFalse(self.FF.copilot_failure_is_401(
+            {"custom_llm_provider": "openai", "exception": exc}))
+        other = type("E", (Exception,), {"status_code": 429})()
+        self.assertFalse(self.FF.copilot_failure_is_401(
+            {"custom_llm_provider": "github_copilot", "exception": other}))
+
+
+@unittest.skipUnless(HAVE_LITELLM, LITELLM_SKIP)
+class TestHookWrappersOnLitellm(EngineCase):
+    """The provider-info and validate_environment wrappers and the failure
+    callback, on stand-in config classes and a private callback list."""
+
+    def setUp(self):
+        super().setUp()
+        import ferry_front as FF
+        from litellm.llms.github_copilot import common_utils as errors
+        self.FF = FF
+        self.auth = type("Auth", (_FakeAuthenticator,), {})
+        auth = self.auth
+
+        class Cfg:
+            def __init__(self):
+                self.authenticator = auth()
+
+            def _get_openai_compatible_provider_info(self, model, api_base, api_key, provider):
+                raise AssertionError("stock provider info ran")
+
+            def validate_environment(self, headers, model, messages, optional_params,
+                                     litellm_params, api_key=None, api_base=None):
+                return {"sent": True}
+
+        self.Cfg = Cfg
+        self.callbacks = []
+        FF.install_copilot_auth_hook(auth, errors=errors, config_classes=[Cfg],
+                                     callbacks=self.callbacks)
+
+    def validate(self):
+        return self.Cfg().validate_environment({}, "gpt-4.1", [], {}, {})
+
+    def test_signed_out_provider_info_has_no_key_and_validate_refuses_401(self):
+        from litellm.exceptions import AuthenticationError
+        base, key, prov = self.Cfg()._get_openai_compatible_provider_info(
+            "gpt-4.1", None, None, "github_copilot")
+        self.assertIsNone(key)
+        self.assertEqual(prov, "github_copilot")
+        with self.assertRaises(AuthenticationError) as cm:
+            self.validate()
+        self.assertEqual(cm.exception.status_code, 401)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_no_seat_is_403_not_sign_in_again(self):
+        from litellm.exceptions import PermissionDeniedError
+        self.sign_in()
+        self.stub.exchange_status = 403
+        with self.assertRaises(PermissionDeniedError) as cm:
+            self.validate()
+        self.assertEqual(cm.exception.status_code, 403)
+
+    def test_github_outage_is_503(self):
+        from litellm.exceptions import ServiceUnavailableError
+        self.sign_in()
+        self.stub.exchange_status = 502
+        with self.assertRaises(ServiceUnavailableError) as cm:
+            self.validate()
+        self.assertEqual(cm.exception.status_code, 503)
+
+    def test_signed_in_validate_passes_through(self):
+        self.sign_in()
+        self.assertEqual(self.validate(), {"sent": True})
+        base, key, _ = self.Cfg()._get_openai_compatible_provider_info(
+            "gpt-4.1", None, None, "github_copilot")
+        self.assertTrue(key.startswith(CP_TOKEN))
+        self.assertEqual(base, self.stub.base)
+
+    def test_failure_callback_drops_only_the_rejected_token(self):
+        self.assertEqual(len(self.callbacks), 1)
+        cb = self.callbacks[0]
+        self.sign_in()
+        cur = self.A.ensure_copilot_token(self.cdir)["token"]
+        exc = type("E", (Exception,), {"status_code": 401})()
+        cb.log_failure_event({"custom_llm_provider": "github_copilot", "exception": exc,
+                              "api_key": "tid=an-older-token"}, None, None, None)
+        self.assertIsNotNone(self.A.cached_copilot_token(self.cdir), "a late 401 dropped a newer token")
+        cb.log_failure_event({"custom_llm_provider": "github_copilot", "exception": exc,
+                              "api_key": cur}, None, None, None)
+        self.assertIsNone(self.A.cached_copilot_token(self.cdir))
+        # installing again adds no second callback
+        self.FF.install_copilot_auth_hook(self.auth, config_classes=[], callbacks=self.callbacks)
+        self.assertEqual(len(self.callbacks), 1)
 
 
 @unittest.skipUnless(HAVE_LITELLM, LITELLM_SKIP)
@@ -528,6 +777,12 @@ model_list:
       model: github_copilot/claude-sonnet-4.5
     model_info:
       public: true
+  - model_name: copilot-embed
+    litellm_params:
+      model: github_copilot/text-embedding-3-small
+    model_info:
+      public: true
+      mode: embedding
 litellm_settings:
   drop_params: true
 router_settings:
@@ -702,6 +957,77 @@ class TestLiveFront(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(len(self.upstream("/copilot_internal/v2/token")), before + 1,
                          "the next request after an upstream 401 re-exchanges")
+
+    def wait_gone(self, path, seconds=10):
+        deadline = time.time() + seconds
+        while os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.1)
+        return not os.path.exists(path)
+
+    def test_signed_out_anthropic_messages_is_a_401(self):
+        code, body = self.post("/v1/messages", {
+            "model": "copilot-sonnet", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(code, 401, body)
+        self.assertIn("ferry auth-copilot login", body)
+        self.assertEqual(self.upstream("/login/device/code"), [])
+
+    def test_signed_out_responses_is_a_401(self):
+        code, body = self.post("/v1/responses", {"model": "copilot-gpt", "input": "hi"})
+        self.assertEqual(code, 401, body)
+        self.assertEqual(self.upstream("/login/device/code"), [])
+
+    def test_anthropic_messages_401_drops_the_copilot_token(self):
+        self.sign_in()
+        self.stub.chat_status = 401
+        try:
+            code, _ = self.post("/v1/messages", {
+                "model": "copilot-sonnet", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(code, 401)
+            self.assertTrue(self.wait_gone(os.path.join(self.cdir, "copilot-token.json")),
+                            "a 401 on /v1/messages left the Copilot token cached")
+        finally:
+            self.stub.chat_status = 200
+
+    def test_embeddings_through_copilot(self):
+        self.sign_in()
+        code, body = self.post("/v1/embeddings", {"model": "copilot-embed", "input": ["a", "b"]})
+        self.assertEqual(code, 200, body + self.front_log())
+        self.assertEqual(len(json.loads(body)["data"]), 2)
+        up = self.upstream("/embeddings")
+        self.assertEqual(len(up), 1)
+        self.assertTrue(up[0]["headers"]["authorization"].startswith("Bearer " + CP_TOKEN))
+
+    def test_signed_out_embeddings_is_a_401(self):
+        code, body = self.post("/v1/embeddings", {"model": "copilot-embed", "input": "a"})
+        self.assertEqual(code, 401, body)
+
+    def test_github_outage_is_not_a_sign_in_error(self):
+        # Its own GitHub token: the server backs off per sign-in, and this
+        # test's failed exchange must not hold up the others.
+        os.makedirs(self.cdir, exist_ok=True)
+        self.A.save_github_token("gho_" + "d" * 36, self.cdir, login="octocat", source="test")
+        self.stub.exchange_status = 502
+        try:
+            code, body = self.post("/v1/chat/completions", {
+                "model": "copilot-gpt", "messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            self.stub.exchange_status = 200
+        self.assertNotEqual(code, 401, "a GitHub outage read as 'sign in again': " + body)
+        # GitHub's own 5xx passes through (502 here); unreachable maps to 503.
+        self.assertEqual(code, 502, body)
+
+    def test_no_copilot_seat_is_a_403(self):
+        os.makedirs(self.cdir, exist_ok=True)
+        self.A.save_github_token("gho_" + "e" * 36, self.cdir, login="octocat", source="test")
+        self.stub.exchange_status = 403
+        try:
+            code, body = self.post("/v1/chat/completions", {
+                "model": "copilot-gpt", "messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            self.stub.exchange_status = 200
+        self.assertEqual(code, 403, body)
 
     def test_openai_chat_non_streaming(self):
         self.sign_in()

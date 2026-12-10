@@ -57,7 +57,7 @@ class Case(unittest.TestCase):
                 json.dump({"token": CP, "fetched_at": int(time.time()),
                            "expires_at": int(time.time()) + 1500, "refresh_in": 1200,
                            "endpoints": {"api": "https://api.example.invalid"},
-                           "sku": "copilot_individual"}, f)
+                           "sku": "copilot_individual", "gh": A._gh_id(GH)}, f)
 
     def ferry(self, *args, stdin=None):
         return subprocess.run([FERRY, *args], env=self.env, capture_output=True, text=True,

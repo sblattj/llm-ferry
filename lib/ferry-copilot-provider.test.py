@@ -83,6 +83,8 @@ class Stub:
         self.token_lifetime = 1500
         self.poll_script = ["authorization_pending", "slow_down", "ok"]
         self.chat_status = 200
+        self.exchange_delay = 0.0
+        self.exchange_no_token = False
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -122,6 +124,10 @@ class Stub:
                 self._record(None)
                 if self.path == "/copilot_internal/v2/token":
                     stub.exchanges += 1
+                    if stub.exchange_delay:
+                        time.sleep(stub.exchange_delay)
+                    if stub.exchange_no_token:
+                        return self._json(200, {"message": "no token here"})
                     if stub.exchange_status != 200:
                         return self._json(stub.exchange_status, {"message": "Bad credentials"})
                     now = int(time.time())
@@ -434,6 +440,38 @@ class TestOutagesAndRaces(EngineCase):
         self.assertEqual(self.A.cached_copilot_token(self.cdir)["token"], cur)
         self.A.invalidate(self.cdir, token=cur)
         self.assertIsNone(self.A.cached_copilot_token(self.cdir))
+
+    def test_requests_queued_behind_a_failed_exchange_do_not_retry_it(self):
+        # GitHub slow and failing: the first request holds the lock through a
+        # 0.5s exchange; the others queue on the lock and must take its
+        # failure, not each run their own 0.5s exchange in turn.
+        self.sign_in()
+        self.stub.exchange_status = 503
+        self.stub.exchange_delay = 0.5
+        statuses = []
+
+        def worker():
+            try:
+                self.A.ensure_copilot_token(self.cdir)
+            except self.A.CopilotAuthError as e:
+                statuses.append(e.status)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        t0 = time.time()
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(30)
+        self.assertEqual(statuses, [503] * 4)
+        self.assertEqual(self.stub.exchanges, 1)
+        self.assertLess(time.time() - t0, 1.5)
+
+    def test_a_200_without_a_token_is_a_502(self):
+        self.sign_in()
+        self.stub.exchange_no_token = True
+        with self.assertRaises(self.A.CopilotAuthError) as cm:
+            self.A.ensure_copilot_token(self.cdir)
+        self.assertEqual(cm.exception.status, 502)
 
     def test_concurrent_cold_start_exchanges_once(self):
         self.sign_in()

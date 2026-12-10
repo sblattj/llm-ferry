@@ -77,9 +77,11 @@ Copilot uses two tokens:
   GitHub's suggested refresh time. Concurrent requests share one exchange (file lock).
 - If GitHub is down or slow at refresh time (network error, 5xx, 429), the
   cached token keeps serving while it has at least 30 seconds left. After a
-  failed exchange, the server waits 30 seconds before trying GitHub again, so
-  an outage costs one slow request, not every request (the exchange times out
-  after 10 seconds).
+  failed exchange, the server waits 30 seconds before trying GitHub again, and
+  requests that arrived during that exchange share its result, so an outage
+  costs one slow request per 30 seconds per server process, not every request.
+  The exchange times out after 10 seconds per network step; a DNS outage can
+  take longer.
 - Errors keep their meaning: signed out or the sign-in rejected is a 401, no
   Copilot seat on the account is a 403, GitHub failing is a 5xx (GitHub's own
   status, or 503 when it cannot be reached).

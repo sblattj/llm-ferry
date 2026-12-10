@@ -53,6 +53,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -75,6 +76,8 @@ API_VERSION = "2025-04-01"
 REFRESH_MARGIN = 60
 HTTP_TIMEOUT = 20
 # The token exchange runs inside the server's request path; keep it short.
+# urllib applies it per socket operation (connect, each read), and a DNS
+# lookup is not covered, so one exchange can take longer in a DNS outage.
 EXCHANGE_TIMEOUT = 10
 # When an exchange fails for a reason that is not GitHub refusing the sign-in
 # (network, 5xx, 429), keep serving the cached Copilot token while it has at
@@ -382,17 +385,35 @@ def _exchange(github_token: str) -> dict:
         raise CopilotAuthError("GitHub rejected the saved token (HTTP 401); " + LOGIN_HINT, 401)
     if status in (403, 404):
         raise CopilotAuthError("this GitHub account has no usable Copilot seat (HTTP %d)" % status, status)
+    if status == 200:
+        # A 200 with no token is GitHub misbehaving, not a sign-in problem.
+        raise CopilotAuthError("Copilot token exchange returned no token", 502)
     raise CopilotAuthError("Copilot token exchange failed (HTTP %d)" % status, status)
 
 
 # (dir, GitHub token tag) -> (retry_after, CopilotAuthError): the last failed
 # exchange, per process. A new sign-in has a new tag, so it is tried at once.
+# Server worker threads read and write it, so every access holds _FAILURES_LOCK.
 _FAILURES: dict = {}
+_FAILURES_LOCK = threading.Lock()
 
 
 def _forget_failures(d: str) -> None:
-    for key in [k for k in _FAILURES if k[0] == d]:
-        _FAILURES.pop(key, None)
+    with _FAILURES_LOCK:
+        for key in [k for k in _FAILURES if k[0] == d]:
+            del _FAILURES[key]
+
+
+def _backed_off(d: str, gh: str, info: dict | None, t: float) -> dict | None:
+    """Inside the backoff after a failed exchange: the usable cached token
+    (soft failure), else raise the remembered error. Outside it: None."""
+    with _FAILURES_LOCK:
+        failed = _FAILURES.get((d, _gh_id(gh)))
+    if not failed or t >= failed[0]:
+        return None
+    if _soft_failure(failed[1]) and _still_usable(info, t):
+        return info
+    raise CopilotAuthError(str(failed[1]), failed[1].status)
 
 
 def _still_usable(info: dict | None, now: float) -> bool:
@@ -439,11 +460,11 @@ def ensure_copilot_token(d: str | None = None, *, force: bool = False, now: floa
     info = _cache_for(d, gh)
     if not force and not _due(info, t):
         return info
-    failed = _FAILURES.get((d, _gh_id(gh)))
-    if not force and failed and t < failed[0]:
-        if _soft_failure(failed[1]) and _still_usable(info, t):
-            return info
-        raise CopilotAuthError(str(failed[1]), failed[1].status)
+    if not force:
+        cached = _backed_off(d, gh, info, t)
+        if cached is not None:
+            return cached
+    started = time.time()
     with _Lock(d):
         gh = read_github_token(d)   # logout or a new sign-in may have landed meanwhile
         if not gh:
@@ -451,14 +472,23 @@ def ensure_copilot_token(d: str | None = None, *, force: bool = False, now: floa
         info = _cache_for(d, gh)    # another worker may have refreshed meanwhile
         if not force and not _due(info, t):
             return info
+        if not force:
+            # Requests that queued on the lock behind a failed exchange take
+            # its result instead of each asking GitHub again in turn.
+            cached = _backed_off(d, gh, info, t + (time.time() - started))
+            if cached is not None:
+                return cached
         try:
             doc = _exchange(gh)
         except CopilotAuthError as e:
-            _FAILURES[(d, _gh_id(gh))] = (t + FAILURE_BACKOFF, e)
+            # Backoff counts from the failure, not from when this call began.
+            with _FAILURES_LOCK:
+                _FAILURES[(d, _gh_id(gh))] = (t + (time.time() - started) + FAILURE_BACKOFF, e)
             if not force and _soft_failure(e) and _still_usable(info, t):
                 return info
             raise
-        _FAILURES.pop((d, _gh_id(gh)), None)
+        with _FAILURES_LOCK:
+            _FAILURES.pop((d, _gh_id(gh)), None)
         fetched = int(time.time() if now is None else now)
         info = {"token": doc["token"], "fetched_at": fetched,
                 "expires_at": int(doc.get("expires_at") or fetched + 1500),

@@ -3050,7 +3050,11 @@ def _install_copilot_401_callback(callbacks=None, logger_base=None):
                     pass
 
         async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-            self.log_failure_event(kwargs, response_obj, start_time, end_time)
+            # invalidate() takes the token file lock, which an exchange may
+            # hold for seconds; never wait for it on the event loop.
+            import asyncio
+            await asyncio.to_thread(self.log_failure_event, kwargs, response_obj,
+                                    start_time, end_time)
 
     callbacks.append(CopilotTokenOn401())
 
@@ -3130,6 +3134,10 @@ def install_copilot_auth_hook(authenticator_class=None, errors=None, config_clas
         def make(orig):
             @wraps(orig)
             def get_error_class(self, error_message, status_code, headers):
+                # This hook does not see which token the request carried, so
+                # it drops whatever is cached: a late 401 here can cost one
+                # extra exchange, never a wrong answer. The chat path's
+                # failure callback below does match the token.
                 if status_code == 401:
                     try:
                         _copilot_engine().invalidate()

@@ -23,6 +23,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -135,6 +136,14 @@ class ClientHarness(unittest.TestCase):
         e.pop("FERRY_MASTER_KEY", None)
         if master_key is not None:
             e["FERRY_MASTER_KEY"] = master_key
+        # v1.57.0 (#14): the bootstrap may detect and install the localhost
+        # forwarder. No test here may reach the real launchd or LaunchAgents,
+        # prompt, or probe the network with a real runtime;
+        # ForwarderBootstrapTest overrides these.
+        e["FERRY_LAUNCHCTL"] = "/usr/bin/false"
+        e["FERRY_LAUNCHAGENTS_DIR"] = os.path.join(self.home, "LaunchAgentsTest")
+        e["FERRY_BOOTSTRAP_NONINTERACTIVE"] = "1"
+        e["FERRY_LOCALNET_PROBE"] = "/usr/bin/true"
         return e
 
     def run_script(self, script, *flags, env=None, expect_ok=True):
@@ -1809,6 +1818,128 @@ class CodexPrimeTestCase(ClientHarness):
         with open(self.models_path()) as f:
             self.assertEqual(f.read(), m_before)
         self.assertIn("[dry-run]", out)
+
+
+def _load_forwarder_test_module():
+    """The launchctl stub lives in ferry-forwarder.test.py; reuse it, not a copy."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "ferry_forwarder_test", os.path.join(REPO, "lib", "ferry-forwarder.test.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the localhost forwarder is macOS-only")
+class ForwarderBootstrapTest(ClientHarness):
+    """Issue #14: bootstrap offers the localhost forwarder, installs it before
+    the tools are wired so they use 127.0.0.1, and cleanup takes it away."""
+
+    def setUp(self):
+        super().setUp()
+        fw = _load_forwarder_test_module()
+        self.fw_free_port = fw.free_port
+        self.agents = self.path("LaunchAgentsTest")
+        self.plist = os.path.join(self.agents, "com.llm-ferry.forwarder.plist")
+        self.lc_log = self.path("launchctl.log")
+        self.lc_state = self.path("launchctl.pid")
+        self.lc = self.path("launchctl-stub")
+        with open(self.lc, "w") as f:
+            f.write(fw.STUB_LAUNCHCTL % {"py": sys.executable, "log": self.lc_log,
+                                         "state": self.lc_state})
+        os.chmod(self.lc, 0o755)
+        self.addCleanup(self._kill_relay)
+        self.blocked = self.path("probe-blocked")
+        with open(self.blocked, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(self.blocked, 0o755)
+        claude = os.path.join(self.bin, "claude")
+        with open(claude, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(claude, 0o755)
+
+    def _kill_relay(self):
+        import signal
+        try:
+            os.killpg(int(open(self.lc_state).read()), signal.SIGTERM)
+        except Exception:
+            pass
+
+    def fenv(self, **extra):
+        e = self.env()
+        e.update(FERRY_LAUNCHAGENTS_DIR=self.agents, FERRY_LAUNCHCTL=self.lc,
+                 FERRY_BOOTSTRAP_NONINTERACTIVE="1")
+        e.update(extra)
+        return e
+
+    def lc_calls(self):
+        if not os.path.exists(self.lc_log):
+            return []
+        return [l.strip() for l in open(self.lc_log) if l.strip()]
+
+    def base_url(self):
+        d = self.read_json(".config", "opencode", "opencode.json")
+        return d["provider"]["ferry"]["options"]["baseURL"]
+
+    def test_forwarder_flag_installs_it_before_wiring(self):
+        lport = self.fw_free_port()
+        p = self.run_script(BOOTSTRAP, "--forwarder",
+                            env=self.fenv(FERRY_FORWARDER_LISTEN=f"127.0.0.1:{lport}"))
+        self.assertTrue(os.path.exists(self.plist), p.stdout + p.stderr)
+        self.assertIn("Forwarder up", p.stdout)
+        self.assertEqual(self.base_url(), f"http://127.0.0.1:{lport}/v1")
+        cl = self.read_json(".config", "ferry", "claude.json")
+        self.assertEqual(str(cl["port"]), str(lport))
+
+    def test_rerun_leaves_a_working_forwarder_alone(self):
+        lport = self.fw_free_port()
+        env = self.fenv(FERRY_FORWARDER_LISTEN=f"127.0.0.1:{lport}")
+        self.run_script(BOOTSTRAP, "--forwarder", env=env)
+        before = len(self.lc_calls())
+        p = self.run_script(BOOTSTRAP, env=self.fenv())
+        self.assertIn("already up", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(self.lc_calls()[before:], [], "a working relay was restarted")
+        self.assertEqual(self.base_url(), f"http://127.0.0.1:{lport}/v1")
+
+    def test_no_forwarder_flag_never_detects_or_installs(self):
+        p = self.run_script(BOOTSTRAP, "--no-forwarder",
+                            env=self.fenv(FERRY_LOCALNET_PROBE=self.blocked))
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertNotIn("Local Network privacy is blocking", p.stdout)
+        self.assertEqual(self.lc_calls(), [])
+        self.assertEqual(self.base_url(), f"http://127.0.0.1:{self.port}/v1")
+
+    def test_auto_without_a_block_stays_quiet(self):
+        p = self.run_script(BOOTSTRAP, env=self.fenv(FERRY_LOCALNET_PROBE="/usr/bin/true"))
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertNotIn("forwarder", p.stdout.lower())
+        self.assertEqual(self.base_url(), f"http://127.0.0.1:{self.port}/v1")
+
+    def test_auto_with_a_block_and_no_tty_prints_the_way_in(self):
+        p = self.run_script(BOOTSTRAP, env=self.fenv(FERRY_LOCALNET_PROBE=self.blocked))
+        self.assertIn("Local Network privacy is blocking", p.stdout)
+        self.assertIn("ferry forwarder install", p.stdout)
+        self.assertIn("--forwarder", p.stdout)
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertEqual(self.base_url(), f"http://127.0.0.1:{self.port}/v1")
+
+    def test_cleanup_stops_and_removes_the_forwarder(self):
+        lport = self.fw_free_port()
+        self.run_script(BOOTSTRAP, "--forwarder",
+                        env=self.fenv(FERRY_FORWARDER_LISTEN=f"127.0.0.1:{lport}"))
+        self.assertTrue(os.path.exists(self.plist))
+        dry = self.run_script(CLEANUP, "--dry-run", env=self.fenv())
+        self.assertIn("bootout gui/", dry.stdout)
+        self.assertTrue(os.path.exists(self.plist), "--dry-run removed the plist")
+        self.run_script(CLEANUP, env=self.fenv())
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertTrue(any(c.startswith("bootout gui/") and c.endswith("/com.llm-ferry.forwarder")
+                            for c in self.lc_calls()), self.lc_calls())
+        self.assertFalse(os.path.exists(self.path(".config", "ferry", "forwarder")))
+
+    def test_help_lists_the_flags(self):
+        p = self.run_script(BOOTSTRAP, "--help", env=self.fenv())
+        self.assertIn("--forwarder | --no-forwarder", p.stdout)
 
 
 if __name__ == "__main__":

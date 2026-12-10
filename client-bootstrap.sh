@@ -1,8 +1,10 @@
 #!/bin/zsh
 # client-bootstrap.sh — Configures a client laptop on the same LAN to use the host's inference server.
 # Installs the 'ferry' CLI on the client and wires opencode to the host. Fully
-# non-interactive when the host is reachable (the only prompt is the host-name
-# fallback when the initial probe fails).
+# non-interactive when the host is reachable. Two prompts can appear: the
+# host-name fallback when the initial probe fails, and (macOS only) the
+# localhost-forwarder offer when Local Network privacy blocks non-Apple apps
+# from the host (--forwarder / --no-forwarder answer it up front).
 #
 #   curl -fsSL http://<host>:<share-port>/client-bootstrap.sh | zsh
 #   curl -fsSL http://<host>:<share-port>/client-bootstrap.sh | zsh -s -- --profiles-only
@@ -88,6 +90,9 @@ NO_PRIME=0
 AGENT_CLIENTS=(pi gemini openhands interpreter goose aider codewhale reasonix omp crush qwen kilo kimi copilot)
 typeset -A AGENT_PICK   # <client> -> no | with (absent = wire when installed)
 NO_AGENTS=0
+# The localhost forwarder (issue #14, macOS): auto = offer it when a Local
+# Network block is detected; yes = install it; no = never offer.
+FORWARDER="auto"
 # The shared master key (v1.22.0): optional. Env first; an explicit --key wins.
 MASTER_KEY="${FERRY_MASTER_KEY:-}"
 
@@ -117,6 +122,10 @@ usage() {
   echo "         --with-<client> wires it anyway, --no-<client> skips it;"
   echo "         --no-agents skips all of them). Recorded as <client>_mode."
   echo "         i.e. ${AGENT_CLIENTS[@]/#/--no-}"
+  echo "       --forwarder | --no-forwarder   (macOS: install, or never offer, the"
+  echo "         localhost forwarder, a launchd job that relays 127.0.0.1 to the host"
+  echo "         for tools Local Network privacy blocks; by default it is offered"
+  echo "         only when 'ferry forwarder detect' finds such a block)"
   echo "       -h | --help"
 }
 
@@ -132,6 +141,8 @@ while [[ $# -gt 0 ]]; do
     --no-codex)        NO_CODEX=1; shift ;;
     --no-prime)        NO_PRIME=1; shift ;;
     --no-agents)       NO_AGENTS=1; shift ;;
+    --forwarder)       FORWARDER="yes"; shift ;;
+    --no-forwarder)    FORWARDER="no"; shift ;;
     --no-*|--with-*)
       _ac="${1#--no-}"; _ac="${_ac#--with-}"
       if (( ! ${AGENT_CLIENTS[(Ie)$_ac]} )); then
@@ -147,7 +158,7 @@ while [[ $# -gt 0 ]]; do
     --key=*)
       MASTER_KEY="${1#--key=}"; shift ;;
     -h|--help)         usage; exit 0 ;;
-    *) echo "Unknown flag: $1"; echo "Want: --profiles-only, --no-opencode, --full-opencode, --key KEY, --with-guardrails, --no-guardrails, --no-claude, --no-cline, --no-codex, --no-prime, --no-agents, --no-<client>, --with-<client>, --help"; exit 1 ;;
+    *) echo "Unknown flag: $1"; echo "Want: --profiles-only, --no-opencode, --full-opencode, --key KEY, --with-guardrails, --no-guardrails, --no-claude, --no-cline, --no-codex, --no-prime, --no-agents, --no-<client>, --with-<client>, --forwarder, --no-forwarder, --help"; exit 1 ;;
   esac
 done
 
@@ -476,6 +487,86 @@ EOF
 )
 chmod 600 "$HOME/.config/ferry/client.json"
 echo "    Successfully saved profile: ~/.config/ferry/client.json"
+
+# 2b. The localhost forwarder (issue #14, macOS only). Local Network privacy can
+# block non-Apple binaries (bun, node, opencode, Claude Code) from the host
+# while curl, an Apple binary, gets through: typical for tools started by
+# launchd or under a tmux server. The forwarder is a per-user LaunchAgent
+# running Apple's /usr/bin/perl that relays 127.0.0.1:<port> to the host, and
+# loopback is never blocked. It goes in BEFORE step 3 so `ferry opencode` /
+# `ferry claude` below already wire to it. Auto mode asks only when
+# `ferry forwarder detect` sees a block; a forwarder already installed is
+# refreshed so it follows a changed host. A ferry too old to have the command
+# (the placeholder CLI) skips the whole step.
+if [[ "$(uname -s)" == "Darwin" && "$FORWARDER" == "yes" ]] \
+   && ! grep -q '_ferry_forwarder_install' "$HOME/.local/bin/ferry" 2>/dev/null; then
+  echo ""
+  echo ">>> --forwarder: the ferry CLI from this host has no 'forwarder' command yet;"
+  echo "    update the host's checkout, then re-run this script. Skipping the forwarder."
+fi
+if [[ "$(uname -s)" == "Darwin" && "$FORWARDER" != "no" ]] \
+   && grep -q '_ferry_forwarder_install' "$HOME/.local/bin/ferry" 2>/dev/null; then
+  FWD_PLIST="${FERRY_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}/com.llm-ferry.forwarder.plist"
+  fwd_install=0
+  # An installed forwarder keeps its own listen address on a rerun, and is
+  # left alone (not restarted, so no stream is cut) when it already relays to
+  # this host and answers.
+  fwd_listen=""; fwd_target=""
+  if [[ -f "$FWD_PLIST" ]]; then
+    fwd_pair="$(python3 - "$FWD_PLIST" <<'PYEOF' 2>/dev/null || true
+import plistlib, sys
+try:
+    pa = plistlib.load(open(sys.argv[1], "rb")).get("ProgramArguments") or []
+    if len(pa) >= 4:
+        print(pa[2], pa[3])
+except Exception:
+    pass
+PYEOF
+)"
+    if [[ -n "$fwd_pair" ]]; then fwd_listen="${fwd_pair%% *}"; fwd_target="${fwd_pair#* }"; fi
+  fi
+  if [[ -n "$fwd_listen" && "$fwd_target" == "$HOST_NAME:$HOST_PORT" ]] \
+     && curl -sS -m 3 -o /dev/null "http://$fwd_listen/v1/models" 2>/dev/null; then
+    echo ""
+    echo ">>> Localhost forwarder already up: http://$fwd_listen -> $HOST_NAME:$HOST_PORT"
+  elif [[ "$FORWARDER" == "yes" || -f "$FWD_PLIST" ]]; then
+    fwd_install=1
+  else
+    fwd_rc=0
+    fwd_msg="$(env -u OPENCODE_CONFIG "$HOME/.local/bin/ferry" forwarder detect 2>&1)" || fwd_rc=$?
+    if [[ $fwd_rc -eq 3 ]]; then
+      echo ""
+      echo ">>> $fwd_msg"
+      fwd_ans=""
+      if [[ -z "${FERRY_BOOTSTRAP_NONINTERACTIVE:-}" ]] && { : < /dev/tty; } 2>/dev/null; then
+        printf "    Install the localhost forwarder now? [Y/n] (30s, default no on timeout): "
+        if read -t 30 fwd_ans < /dev/tty; then
+          [[ -z "$fwd_ans" ]] && fwd_ans="y"
+        else
+          echo ""
+        fi
+      fi
+      if [[ "$fwd_ans" == [Yy]* ]]; then
+        fwd_install=1
+      else
+        echo "    Skipped. Later: ferry forwarder install && ferry update"
+        echo "    (or re-run this script with --forwarder)"
+      fi
+    fi
+  fi
+  if [[ $fwd_install -eq 1 ]]; then
+    echo ""
+    echo ">>> Installing the localhost forwarder (127.0.0.1 -> $HOST_NAME:$HOST_PORT)..."
+    fwd_args=(--target "$HOST_NAME:$HOST_PORT" --quiet)
+    [[ -n "$fwd_listen" ]] && fwd_args+=(--listen "$fwd_listen")
+    if env -u OPENCODE_CONFIG "$HOME/.local/bin/ferry" forwarder install "${fwd_args[@]}"; then
+      echo "    \033[1;32mForwarder up\033[0m: the tools wired below will use 127.0.0.1"
+    else
+      echo "    WARNING: the forwarder did not come up (see above); the tools below"
+      echo "    are wired to the host directly. Retry: ferry forwarder install && ferry update"
+    fi
+  fi
+fi
 
 # 3. Automatic opencode configuration (the one supported integration; everything
 # else can point an OpenAI-compatible client at http://HOST:8090/v1 by hand).

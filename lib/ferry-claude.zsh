@@ -138,13 +138,15 @@ _ferry_claude_usage() {
 ferry claude — point Claude Code at the ferry endpoint by lane name.
 
 Usage:
-  ferry claude [--host H] [--port P] [--key K] [--wrappers]
+  ferry claude [--host H] [--port P] [--key K] [--wrappers] [--no-forwarder]
 
   (no flags)   Install the ~/.zshrc wrappers (claude-ferry / claude-ferry-local)
                and write ~/.config/ferry/claude.json recording the lane map.
                Host resolves from --host, else ~/.config/ferry/client.json;
                on a host machine (no client.json) it defaults to 127.0.0.1:8090.
   --wrappers   Install ONLY the zshrc wrappers (used by host-reset.sh).
+  --no-forwarder  Wire the host directly even when `ferry forwarder` relays
+               127.0.0.1 to it (by default the relay wins when it answers).
   --host H     Endpoint host to bake into the wrappers.
   --port P     Endpoint port (default 8090).
   --key K      Bearer token the wrappers send to the front door. Kept in
@@ -163,7 +165,7 @@ cmd_claude() {
   # plays which role. The JSON is the machine-readable twin of the wrappers —
   # other tooling (host-reset.sh, tests) reads the mapping instead of parsing
   # zshrc — so both are written in one pass and always agree.
-  local cl_host="" cl_port="" cl_key="" _wrappers_only=0
+  local cl_host="" cl_port="" cl_key="" _wrappers_only=0 use_forwarder=1
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -171,6 +173,7 @@ cmd_claude() {
       --port)     cl_port="$2"; shift 2 ;;
       --key)      cl_key="$2"; shift 2 ;;
       --wrappers) _wrappers_only=1; shift ;;
+      --no-forwarder) use_forwarder=0; shift ;;
       --help|-h)  _ferry_claude_usage; return 0 ;;
       *) echo "Unknown option for 'ferry claude': $1"; exit 1 ;;
     esac
@@ -208,6 +211,17 @@ except Exception:
     fi
   fi
   cl_port="${cl_port:-8090}"
+
+  # Issue #14: same rule as `ferry opencode`. Claude Code is a non-Apple
+  # binary that macOS Local Network privacy can block from the LAN host; the
+  # localhost forwarder, when it relays to this host and answers, is not.
+  if (( use_forwarder )) && (( $+functions[_ferry_forwarder_for] )); then
+    local cl_fwd; cl_fwd="$(_ferry_forwarder_for "$cl_host" "$cl_port")"
+    if [[ -n "$cl_fwd" ]]; then
+      echo ">>> Using the localhost forwarder http://$cl_fwd (it relays to $cl_host:$cl_port; --no-forwarder skips it)"
+      cl_host="${cl_fwd%:*}"; cl_port="${cl_fwd##*:}"
+    fi
+  fi
 
   # Key precedence: --key, else the client profile's api_key (a v1.39.0 device
   # key), else its optional master_key, else empty (the wrappers then send the legacy 'local' token). Read fresh from

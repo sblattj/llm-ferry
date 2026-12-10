@@ -236,6 +236,26 @@ else
   zsh "$APP_DIR/ferry" install
 fi
 
+# --- 5b. Remove the localhost forwarder (issue #14) -------------------------
+# A client's forwarder relays 127.0.0.1:<port> to its old host, usually on
+# 8090, which is this new host's own front-door port. Remove it while ferry is
+# still in client mode.
+FWD_PLIST="${FERRY_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}/com.llm-ferry.forwarder.plist"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ -f "$FWD_PLIST" ]]; then
+    echo ""
+    say ">>> Removing the client's localhost forwarder..."
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "    [dry-run] ferry forwarder uninstall"
+    else
+      zsh "$APP_DIR/ferry" forwarder uninstall || warn "could not remove it; run: ferry forwarder uninstall"
+    fi
+  fi
+  # Also a job still loaded after its plist was deleted: it would hold the
+  # port `ferry up` needs. Harmless when nothing is loaded.
+  [[ $DRY_RUN -eq 1 ]] || "${FERRY_LAUNCHCTL:-launchctl}" bootout "gui/$(id -u)/com.llm-ferry.forwarder" >/dev/null 2>&1 || true
+fi
+
 # --- 6. Archive the client identity -----------------------------------------
 # This is the pivot: the move flips ferry out of CLIENT_MODE. Do it AFTER the
 # bootstrap so a failed install leaves the machine a recoverable client, and

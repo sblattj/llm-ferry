@@ -105,6 +105,12 @@ class AgentsScriptsTest(unittest.TestCase):
         for k in ("OPENCODE_CONFIG", "OPENCODE_TUI_CONFIG", "XDG_CONFIG_HOME",
                   "XDG_CACHE_HOME", "XDG_DATA_HOME", "FERRY_MASTER_KEY"):
             e.pop(k, None)
+        # v1.57.0 (#14): bootstrap and cleanup touch the localhost forwarder on
+        # macOS; keep them away from the real launchd and LaunchAgents.
+        e["FERRY_LAUNCHCTL"] = "/usr/bin/false"
+        e["FERRY_LAUNCHAGENTS_DIR"] = os.path.join(self.home, "LaunchAgentsTest")
+        e["FERRY_BOOTSTRAP_NONINTERACTIVE"] = "1"
+        e["FERRY_LOCALNET_PROBE"] = "/usr/bin/true"
         return e
 
     def run_script(self, script, *flags):

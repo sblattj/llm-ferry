@@ -1228,6 +1228,17 @@ cmd_status() {
     else
       echo ">>> Connection Health: ${C_RED}OFFLINE${C_RESET} (Check Wi-Fi/cable or network status)"
     fi
+    # Issue #14: the localhost forwarder, and whether macOS Local Network
+    # privacy is what stands between this machine's tools and the host.
+    # macOS only; the diagnosis only when the host answered (OFFLINE already
+    # says the rest, and the probe would just wait out its timeout).
+    if (( $+functions[_ferry_forwarder_status_lines] )) && [[ "$(uname -s)" == Darwin ]]; then
+      echo "================================================================="
+      _ferry_forwarder_status_lines
+      if [[ "$probe_code" == 2* || "$probe_code" == 401 ]]; then
+        _ferry_forwarder_status_diagnosis
+      fi
+    fi
     echo "================================================================="
     return
   fi

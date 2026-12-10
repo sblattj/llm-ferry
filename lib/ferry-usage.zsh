@@ -98,6 +98,10 @@ Commands:
                        ferry autostart install [--quiet] [--dry-run] | uninstall | status
   boot               [Host] What the LaunchAgent runs: start whatever is not listening
                        ferry boot [--dry-run]
+  forwarder          [Client, macOS] Relay 127.0.0.1 to the host through a launchd job
+                       (Apple's perl), for tools Local Network privacy blocks from the LAN
+                       ferry forwarder install [--listen 127.0.0.1:PORT] [--target HOST:PORT] [--dry-run] [--quiet]
+                       ferry forwarder uninstall | status | detect
   expose <port>      [Client] Publish 127.0.0.1:<port> from the host, dialling only
                        outbound — for a laptop that cannot accept inbound at all
                        ferry expose <port> [--as PUBLIC] [--host H] [--reconnect] [--token -]
@@ -114,7 +118,7 @@ Commands:
                        eval "\$(ferry env --host H)"  [--proxy-port P] [--hf-port P2] [--write]
   opencode           [Client] Auto-wire opencode to route through the host (detects served models)
                         ferry opencode [--host H] [--port P] [--config PATH] [--model M] [--small-model SM] [--super] [--no-default]
-                        ferry opencode [--tui-config PATH | --no-tui-config] [--keep-cache] [--no-install]
+                        ferry opencode [--tui-config PATH | --no-tui-config] [--keep-cache] [--no-install] [--no-forwarder]
   claude             [Dual] Wire Claude Code to the ferry endpoint: installs the
                        claude-ferry / claude-ferry-local wrappers (cloud: heavy/flash,
                        local: local-orch/local-sub) and records the lane map

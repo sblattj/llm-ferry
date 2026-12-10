@@ -129,6 +129,30 @@ PYEOF
 fi
 echo ""
 
+# --- 1d. Remove the localhost forwarder (issue #14, macOS) ------------------
+# `ferry forwarder install` left a per-user LaunchAgent. Stop it and remove its
+# plist; the relay script lives in ~/.config/ferry and goes with section 3.
+# Inline rather than `ferry forwarder uninstall`, so a half-removed install
+# (no CLI left) still comes out clean.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  FWD_PLIST="${FERRY_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}/com.llm-ferry.forwarder.plist"
+  echo ">>> Removing the localhost forwarder (launchd job com.llm-ferry.forwarder)..."
+  # bootout even with no plist: a job still loaded after its plist was deleted
+  # keeps relaying until logout. Harmless when nothing is loaded.
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "    [dry-run] ${FERRY_LAUNCHCTL:-launchctl} bootout gui/$(id -u)/com.llm-ferry.forwarder"
+  else
+    "${FERRY_LAUNCHCTL:-launchctl}" bootout "gui/$(id -u)/com.llm-ferry.forwarder" >/dev/null 2>&1 || true
+  fi
+  if [[ -f "$FWD_PLIST" ]]; then
+    run rm -f "$FWD_PLIST"
+    echo "    Removed $FWD_PLIST"
+  else
+    echo "    Not present, skipping."
+  fi
+  echo ""
+fi
+
 # --- 2. Remove the ferry CLI ------------------------------------------------
 FERRY_BIN="$HOME/.local/bin/ferry"
 echo ">>> Removing the 'ferry' CLI..."

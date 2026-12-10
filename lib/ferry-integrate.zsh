@@ -603,6 +603,8 @@ cmd_opencode() {
   # entry when the config we are writing IS the global takeover target".
   local tui_mode="auto" tui_path="${OPENCODE_TUI_CONFIG:-}"
   local keep_cache=0 do_install=1
+  # Issue #14: use the localhost forwarder when it relays to this same host.
+  local use_forwarder=1
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -626,6 +628,7 @@ cmd_opencode() {
       --keep-cache)   keep_cache=1; shift ;;
       # Skip the `opencode plugin` pre-install/verify pass after the write.
       --no-install)   do_install=0; shift ;;
+      --no-forwarder) use_forwarder=0; shift ;;
       --no-default)   set_default=0; shift ;;
       --local)        prefer_local=1; shift ;;
       # Retained for compatibility: --force used to bypass a refusal to rewrite
@@ -655,6 +658,18 @@ cmd_opencode() {
     oc_host="127.0.0.1"
     echo ">>> No --host and no client profile: this is the HOST, so wiring it to its"
     echo "    own proxy at http://127.0.0.1:$oc_port/v1."
+  fi
+
+  # Issue #14: when `ferry forwarder` relays 127.0.0.1 to exactly this host
+  # and answers, wire opencode to the relay instead. macOS Local Network
+  # privacy can block opencode (a non-Apple binary) from the LAN host, never
+  # from loopback. --no-forwarder keeps the direct address.
+  if (( use_forwarder )) && (( $+functions[_ferry_forwarder_for] )); then
+    local oc_fwd; oc_fwd="$(_ferry_forwarder_for "$oc_host" "$oc_port")"
+    if [[ -n "$oc_fwd" ]]; then
+      echo ">>> Using the localhost forwarder http://$oc_fwd (it relays to $oc_host:$oc_port; --no-forwarder skips it)"
+      oc_host="${oc_fwd%:*}"; oc_port="${oc_fwd##*:}"
+    fi
   fi
 
   # Flag wins over the boot-loaded profile key; both unset keeps the legacy token.

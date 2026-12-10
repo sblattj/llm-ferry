@@ -68,6 +68,7 @@ It goes further than serving inference: it can **ferry whole models and files** 
 - [Ferrying models & files across the LAN](#ferrying-models--files-across-the-lan)
 - [Route a client's downloads through the host](#route-a-clients-downloads-through-the-host)
 - [Survive a reboot (host autostart)](#survive-a-reboot-host-autostart)
+- [Tools on a Mac client can't reach the host (localhost forwarder)](#tools-on-a-mac-client-cant-reach-the-host-localhost-forwarder)
 - [Reverse expose: publish a client's port through the host](#reverse-expose-publish-a-clients-port-through-the-host)
 - [Remote access (Tailscale)](#remote-access-tailscale)
 - [Local models — operating notes](#local-models--operating-notes)
@@ -201,6 +202,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.57.0: a localhost forwarder gets past macOS Local Network privacy](docs/releases/v1.57.0.md)**: `ferry forwarder install` relays `127.0.0.1` to the host through a launchd job run by Apple's own `perl`, so opencode and Claude Code reach the host when macOS blocks them from the LAN; bootstrap offers it, `ferry opencode` and `ferry claude` use it when it is up, and `ferry status` says when Local Network privacy is the problem (#14).
 - **[v1.56.4: ferry install links the real file, and the wrappers hold no name or key](docs/releases/v1.56.4.md)**: `ferry install` links `~/.local/bin/ferry` to the file you ran (#12); `claude-ferry` and `codex-ferry` look up the client name and key when they run, so `~/.zshrc` holds neither (#13). Clients rerun the setup to get the new wrappers.
 - **[v1.56.3: damaged markers in ~/.zshrc never cost you a line](docs/releases/v1.56.3.md)**: with a ferry marker missing, doubled or out of order, ferry leaves `~/.zshrc` as it is and says what to fix; replacing or removing a block keeps a backup (#11).
 - **[v1.56.2: a client update keeps your OpenCode agents, and the goal plugin installs on OpenCode 2](docs/releases/v1.56.2.md)**: `ferry opencode` and `ferry update --client` update only ferry's own agent entries and keep your agents and permission rules (#9); the goal plugin installs on OpenCode 1.x and 2.x (#10).
@@ -372,6 +374,26 @@ ferry autostart uninstall    # unload and remove it
 
 At login the agent runs `ferry boot`, which waits (up to 60s) for the network, starts `ferry up` if nothing listens on `8090` (and checks `/health/liveliness` for up to 90s, so a boot that leaves the endpoint dead is reported as a failure; with no `~/.config/ferry/litellm.yaml` yet it asks you to run `ferry up` by hand once), then makes sure the share server (`8095`) is up, and the relay (`8098`) too if this host has run `ferry relay` once. It only starts what is missing, so re-running it is harmless; `install` is idempotent too. Output goes to `~/.config/ferry/boot.log`. Host and macOS only; a client refuses to install it, and `ferry boot` on a machine that has since become a client does nothing.
 
+## Tools on a Mac client can't reach the host (localhost forwarder)
+
+macOS Local Network privacy decides, per app, whether a program may talk to other machines on the LAN. A program with no app to answer for it can be denied without a prompt: a CLI started by launchd, or anything under a tmux server that launchd started. Then `opencode`, Claude Code, `bun` and `node` fail with `EHOSTUNREACH` or `FailedToOpenSocket` while `curl` (an Apple binary) still reaches the host, which makes the host look fine and the tool look broken. Loopback is not covered by the check.
+
+The forwarder is a per-user LaunchAgent that runs Apple's `/usr/bin/perl` with a small TCP relay from `127.0.0.1:<port>` to the host in `~/.config/ferry/client.json`. No sudo, no root daemon.
+
+```bash
+ferry forwarder detect      # is Local Network privacy the problem? exit 3 = yes, 4 = host down
+ferry forwarder install     # write ~/Library/LaunchAgents/com.llm-ferry.forwarder.plist, load it, check /v1/models through it
+ferry update                # re-wire opencode and Claude Code; they now use 127.0.0.1
+ferry forwarder status      # installed? loaded? relay? answering? plus the log tail
+ferry forwarder uninstall   # stop and remove it, then run ferry update to point the tools back at the host
+```
+
+- `install` listens on `127.0.0.1:<the host's port>` by default (`--listen 127.0.0.1:PORT` picks another, and anything that is not loopback is refused), relays to client.json's host (`--target HOST:PORT` overrides), refuses a port something else already holds, and fails loudly if the host does not answer through it. `--dry-run` prints the plist and changes nothing. The relay resolves the host name on every connection and copies bytes unchanged, so streaming responses pass through. Its log is `~/.config/ferry/forwarder.log`.
+- `ferry opencode` and `ferry claude` wire `127.0.0.1:<listen port>` whenever the forwarder relays to the same host and port they would use and answers right now. Otherwise they wire the host directly, as before. `--no-forwarder` always wires the host directly.
+- `ferry status` on a client shows a `forwarder:` line, says whether Local Network privacy blocks this machine (it compares `curl` with a non-Apple runtime: `bun`, `node` or a non-Apple `python3`), and warns when opencode is wired to a loopback relay that no longer answers.
+- The client bootstrap runs `ferry forwarder detect` and, on macOS with a block, asks whether to install it before the tools are wired (`--forwarder` installs it without asking, `--no-forwarder` never offers it; neither removes one that is installed, use `ferry forwarder uninstall` for that). On a rerun a forwarder that already relays to this host and answers is left alone; otherwise it is refreshed on its own listen address, so it follows a changed host. `client-cleanup.sh` and `client-to-host.sh` remove it.
+- Known gap: only `ferry opencode` and `ferry claude` switch to the forwarder on their own. The other wired CLIs (Cline, Codex, Prime and the `ferry agents` list) still point at the host; give them `--host 127.0.0.1 --port <listen port>` by hand if they hit the same block.
+
 ## Reverse expose: publish a client's port through the host
 
 Every other feature pushes **host → client**. This is the missing direction: a locked-down laptop that can only make **outbound** connections dials the host, and the host does the listening.
@@ -487,6 +509,7 @@ Everything runs on your own hardware and network. The front door answers only re
 | `status` | both | Host: per-lane listeners, memory, and served lane names. Client: connection health + the host's lanes |
 | `update [--full] [--host\|--client] [--dry-run]` | both | Catch this machine up (host rebuilds and re-links, client re-pulls). `--full` also reloads the GPU lanes |
 | `dash [--open] [--port P] [--ferry URL]` | host | Live route-proxy dashboard on `8091` (`--grafana` → full Grafana/VictoriaMetrics stack; also standalone `ferry-dash`) |
+| `forwarder install\|uninstall\|status\|detect` | client | macOS: a launchd job (Apple's `perl`) relays `127.0.0.1` to the host, for tools Local Network privacy blocks from the LAN; `ferry opencode`/`claude` use it when it is up |
 | `autostart install\|uninstall\|status` / `boot` | host | Survive a reboot: a launchd LaunchAgent runs `ferry boot` at login to bring the endpoint, share server and relay back (macOS) |
 | `share` | host | Serve the client bootstrap + ferry transfer routes over the LAN (`8095`) |
 | `auth-claude login\|status\|refresh\|logout` | host | Manage the Claude Pro/Max subscription OAuth credential |

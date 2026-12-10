@@ -112,6 +112,7 @@ case "$COMMAND" in
   keys)          cmd_keys "$@" ;;
   update)        cmd_update "$@" ;;
   autostart)     cmd_autostart "$@" ;;
+  forwarder)     cmd_forwarder "$@" ;;
   boot)          cmd_boot "$@" ;;
   migrate)       cmd_migrate "$@" ;;
   dash)          cmd_dash "$@" ;;

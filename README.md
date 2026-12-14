@@ -205,6 +205,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.58.0: keyed LAN peers for the local model, and a window info route](docs/releases/v1.58.0.md)**: `ferry lan on --allow CIDR` lets LAN devices use the host's local model with a device key, inside an address allow-list, with a shared in-flight cap; `GET /v1/ferry/info` reports the local model's window (#16).
 - **[v1.57.0: a localhost forwarder gets past macOS Local Network privacy](docs/releases/v1.57.0.md)**: `ferry forwarder install` relays `127.0.0.1` to the host through a launchd job run by Apple's own `perl`, so opencode and Claude Code reach the host when macOS blocks them from the LAN; bootstrap offers it, `ferry opencode` and `ferry claude` use it when it is up, and `ferry status` says when Local Network privacy is the problem (#14).
 - **[v1.56.4: ferry install links the real file, and the wrappers hold no name or key](docs/releases/v1.56.4.md)**: `ferry install` links `~/.local/bin/ferry` to the file you ran (#12); `claude-ferry` and `codex-ferry` look up the client name and key when they run, so `~/.zshrc` holds neither (#13). Clients rerun the setup to get the new wrappers.
 - **[v1.56.3: damaged markers in ~/.zshrc never cost you a line](docs/releases/v1.56.3.md)**: with a ferry marker missing, doubled or out of order, ferry leaves `~/.zshrc` as it is and says what to fix; replacing or removing a block keeps a backup (#11).

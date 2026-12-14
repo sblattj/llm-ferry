@@ -2635,14 +2635,17 @@ class LaneCatalogueFilter:
     async def _info(self, scope, send):
         """GET /v1/ferry/info, answered here and never forwarded.
 
-        A provably loopback caller needs no credential; anyone else needs a
-        valid device key or the master (authenticate() already ran, and with
-        lan.json on, the gate already refused a non-key peer). Deliberately
-        not _bearer_ok, which passes everyone when no master is configured."""
+        A provably loopback caller needs no credential. Off box, it follows
+        the door: with no master key and no lan.json, the door serves a bare
+        caller everywhere, so this route does too; otherwise a valid device
+        key or the master is needed (authenticate() already ran, and with
+        lan.json on, the gate already refused a non-key peer)."""
         path = INFO_PATH
         entry = scope.get(KEY_ENTRY_SCOPE)
+        keyless_door = (not (os.environ.get("LITELLM_MASTER_KEY") or "").strip()
+                        and scope.get(LAN_POLICY_SCOPE) is None)
         if not is_provably_loopback(scope) and entry is None \
-                and scope.get(KEY_SCOPE) != "master":
+                and scope.get(KEY_SCOPE) != "master" and not keyless_door:
             return await self._reply(send, 401, key_error_body(
                 path, 401, "%s needs a ferry device key or the master key" % path))
         if scope.get("method", "GET").upper() != "GET":

@@ -441,11 +441,24 @@ class TestInfo(LanCase):
                     self.assertEqual(self.info(client=PEER)[0], 401)
         self.assertEqual(self.app.calls, 0)
 
-    def test_off_box_without_a_key_is_401_even_with_no_master(self):
+    def test_keyless_door_answers_bare_off_box(self):
+        # No master key and no lan.json: the rest of the door serves a bare
+        # caller, so the info route does too (a keyless LAN pilot can size
+        # its requests).
         with mock.patch.dict(os.environ, {"FERRY_LOCAL_WINDOW": "65536",
                                           "LITELLM_MASTER_KEY": ""}):
-            self.assertEqual(self.info(client=OUTSIDE)[0], 401)
-            self.assertEqual(self.info(bearer("sk-other"), client=OUTSIDE)[0], 401)
+            status, _, doc = self.info(client=OUTSIDE)
+            self.assertEqual(status, 200)
+            self.assertEqual(doc["models"]["local-orch"], {"window": 65536})
+            self.assertEqual(self.info(bearer("sk-other"), client=OUTSIDE)[0], 200)
+        self.assertEqual(self.app.calls, 0)
+
+    def test_keyless_door_with_policy_on_still_needs_a_key(self):
+        self.policy()
+        with mock.patch.dict(os.environ, {"FERRY_LOCAL_WINDOW": "65536",
+                                          "LITELLM_MASTER_KEY": ""}):
+            self.assertEqual(self.info(client=PEER)[0], 401)
+            self.assertEqual(self.info(client=OUTSIDE)[0], 403)
         self.assertEqual(self.app.calls, 0)
 
     def test_proxied_loopback_needs_a_key(self):

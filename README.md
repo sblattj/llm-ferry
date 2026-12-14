@@ -515,7 +515,7 @@ A laptop on your LAN that runs its own agents can borrow this host's local model
   `--sources` pins the key to those caller addresses and `--concurrency` caps its in-flight requests. `ferry lan on` refuses `0.0.0.0/0`, `::/0` and any entry wider than `/16`.
 - **Undo.** `ferry lan off` removes the file and the host goes back to how it was before: any caller that reaches the port is served, gated only by the master key if one is set. A broken or unreadable file (a dangling symlink included) is not "off": every off-box caller is refused (403) until it is fixed or removed.
 - **Deployment ids count.** The per-peer local cap also covers a local lane addressed by its deployment id (`local-orch-mlx`), so pin a peer key with `--lanes local-orch`, which refuses those ids outright.
-- **What a peer can ask.** `GET /v1/ferry/info` returns `{"models": {"local-orch": {"window": W, "cap": C}, "local-sub": {...}}}`: the local server's context window `W` (its `--max-kv-size`) and, when set, a per-request cap `C` (`FERRY_LOCAL_PEER_CAP`).
+- **What a peer can ask.** `GET /v1/ferry/info` (loopback, a device key or the master key; on a host with no master key and no `lan.json`, any caller, like the rest of the door) returns `{"models": {"local-orch": {"window": W, "cap": C}, "local-sub": {...}}}`: the local server's context window `W` (its `--max-kv-size`) and, when set, a per-request cap `C` (`FERRY_LOCAL_PEER_CAP`).
 - **The bind stays as it is.** The port is not rebound and no firewall rule is added. The gate lives in the front door, so a peer outside `allow` or without a key is refused whatever address it reaches.
 
 ## Privacy

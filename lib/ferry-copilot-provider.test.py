@@ -56,6 +56,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E40
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONT = os.path.join(REPO, "front")
 sys.path.insert(0, FRONT)
+# Never the host's real ~/.config/ferry/lan.json: with it present, off-box test peers would be refused.
+os.environ["FERRY_LAN_FILE"] = "/nonexistent/ferry-test-lan.json"
 
 HAVE_LITELLM = importlib.util.find_spec("litellm") is not None
 LITELLM_SKIP = ("SKIPPED LOUDLY: litellm is not importable and %s does not exist, "

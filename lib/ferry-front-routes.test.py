@@ -53,6 +53,8 @@ import unittest  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "front"))
+# Never the host's real ~/.config/ferry/lan.json: with it present, off-box test peers would be refused.
+os.environ["FERRY_LAN_FILE"] = "/nonexistent/ferry-test-lan.json"
 
 MASTER = "sk-routes-test-master"
 TMP = tempfile.mkdtemp(prefix="ferry-front-routes-")
@@ -103,7 +105,7 @@ UNMETERED_ENDPOINTS = {
     "responses_websocket_endpoint": [("WEBSOCKET", "/v1/responses"), ("WEBSOCKET", "/responses")],
 }
 # Answered by the front itself; litellm must have no route there.
-FRONT_OWNED = [("GET", FF.FLEET_PATH), ("POST", FF.FLEET_PATH)]
+FRONT_OWNED = [("GET", FF.FLEET_PATH), ("POST", FF.FLEET_PATH), ("GET", FF.INFO_PATH)]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WEBSOCKET")
 # Adversarial fills: the first segments of admitted client routes, litellm's

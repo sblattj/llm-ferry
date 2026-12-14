@@ -74,6 +74,7 @@ It goes further than serving inference: it can **ferry whole models and files** 
 - [Local models — operating notes](#local-models--operating-notes)
 - [Platform support](#platform-support)
 - [Device keys](#device-keys)
+- [Keyed LAN peers](#keyed-lan-peers)
 - [Privacy](#privacy)
 - [Command reference](#command-reference)
 - [FAQ](#faq)
@@ -498,9 +499,28 @@ Every client can hold **its own key** instead of the shared master key, so you c
 - **Failure modes.** A corrupt `keys.json` refuses every device key (401) and a broken usage DB refuses them with a 503. Each problem gets one rate-limited line in the front log. The master key keeps working through both. A client that sends a device key alongside a different credential gets a 401 (ambiguous credentials). The `claude-ferry` wrappers therefore run Claude Code without an `ANTHROPIC_API_KEY` exported by your shell. Re-run `ferry claude` to refresh wrappers installed before this fix.
 - **Files:** `~/.config/ferry/keys.json` (0600; hashes only, and a key is never stored or logged) and `~/.config/ferry/keys-usage.sqlite` (counters).
 
+## Keyed LAN peers
+
+A laptop on your LAN that runs its own agents can borrow this host's local model, behind a device key and an address allow-list. It is off by default. With no policy file, nothing here changes: loopback callers, the master key and every cloud lane behave as before.
+
+- **What the policy does.** `~/.config/ferry/lan.json` (override with `FERRY_LAN_FILE`) holds `{"peers": "keyed", "allow": [...], "peer_local_inflight": N}`. A caller that is not on loopback must be inside `allow` **and** carry a device key. Loopback callers are unchanged. The front door re-reads the file on every request, so there is no reload.
+- **Turn it on.**
+
+  ```bash
+  ferry keys add laptop-2 --lanes local-orch --sources 192.0.2.20 --concurrency 1
+  ferry lan on --allow 192.0.2.0/24 --inflight 1
+  ferry lan show
+  ```
+
+  `--sources` pins the key to those caller addresses and `--concurrency` caps its in-flight requests. `ferry lan on` refuses `0.0.0.0/0`, `::/0` and any entry wider than `/16`.
+- **Undo.** `ferry lan off` removes the file and the host goes back to how it was before: any caller that reaches the port is served, gated only by the master key if one is set. A broken or unreadable file (a dangling symlink included) is not "off": every off-box caller is refused (403) until it is fixed or removed.
+- **Deployment ids count.** The per-peer local cap also covers a local lane addressed by its deployment id (`local-orch-mlx`), so pin a peer key with `--lanes local-orch`, which refuses those ids outright.
+- **What a peer can ask.** `GET /v1/ferry/info` returns `{"models": {"local-orch": {"window": W, "cap": C}, "local-sub": {...}}}`: the local server's context window `W` (its `--max-kv-size`) and, when set, a per-request cap `C` (`FERRY_LOCAL_PEER_CAP`).
+- **The bind stays as it is.** The port is not rebound and no firewall rule is added. The gate lives in the front door, so a peer outside `allow` or without a key is refused whatever address it reaches.
+
 ## Privacy
 
-Everything runs on your own hardware and network. The front door answers only requests carrying the **master key** (`LITELLM_MASTER_KEY`) or a **[device key](#device-keys)** minted from it (a keyless request gets a 401); a bootstrapped v1.39.0 client holds only its own revocable device key. The LAN transport is still **plain HTTP**, so that key travels in a header anyone sharing the wire can read: it is an auth layer, not encryption — enough to keep a neighbor's laptop or a misaddressed `curl` out, not enough for a hostile network. The hostile-network answer is [Tailscale Serve](#remote-access-tailscale). The MLX servers bind `127.0.0.1`, so the GPU lanes are reachable only through the front door. Cloud calls go host→provider over HTTPS using the host's keys, so **client devices never see the provider keys** — its ferry key is the one credential a client holds. The one transport built for an untrusted channel is `ferry drop` / `ferry pickup`, which encrypts before the data leaves the machine. Client telemetry (`ferry msg` / `ferry log`) is appended to `~/.config/ferry/client_logs.txt` on the host, outside any checkout. The observability stack binds to `127.0.0.1` only. A port published with `ferry relay` is reachable by anything that can reach the host on that port — whatever you `ferry expose` must carry its own authentication.
+Everything runs on your own hardware and network. The front door answers only requests carrying the **master key** (`LITELLM_MASTER_KEY`) or a **[device key](#device-keys)** minted from it (a keyless request gets a 401; with [keyed LAN peers](#keyed-lan-peers) on, a non-loopback caller also has to sit inside the allow-list); a bootstrapped v1.39.0 client holds only its own revocable device key. The LAN transport is still **plain HTTP**, so that key travels in a header anyone sharing the wire can read: it is an auth layer, not encryption — enough to keep a neighbor's laptop or a misaddressed `curl` out, not enough for a hostile network. The hostile-network answer is [Tailscale Serve](#remote-access-tailscale). The MLX servers bind `127.0.0.1`, so the GPU lanes are reachable only through the front door. Cloud calls go host→provider over HTTPS using the host's keys, so **client devices never see the provider keys** — its ferry key is the one credential a client holds. The one transport built for an untrusted channel is `ferry drop` / `ferry pickup`, which encrypts before the data leaves the machine. Client telemetry (`ferry msg` / `ferry log`) is appended to `~/.config/ferry/client_logs.txt` on the host, outside any checkout. The observability stack binds to `127.0.0.1` only. A port published with `ferry relay` is reachable by anything that can reach the host on that port — whatever you `ferry expose` must carry its own authentication.
 
 ## Command reference
 

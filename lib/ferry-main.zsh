@@ -2,7 +2,7 @@
 # ----------------- PARSER -----------------
 
 # Help for ONE command, printed WITHOUT entering its cmd_ function. A command
-# with its own usage function (_ferry_<cmd>_usage: auth-claude, claude, fleet, keys)
+# with its own usage function (_ferry_<cmd>_usage: auth-claude, claude, fleet, keys, lan)
 # prints that; every other command prints its entry from the usage() banner.
 # Returns 1 when <cmd> is not a known command.
 _ferry_help_for() {
@@ -111,6 +111,7 @@ case "$COMMAND" in
   copilot)       cmd_copilot "$@" ;;
   fleet)         cmd_fleet "$@" ;;
   keys)          cmd_keys "$@" ;;
+  lan)           cmd_lan "$@" ;;
   update)        cmd_update "$@" ;;
   autostart)     cmd_autostart "$@" ;;
   forwarder)     cmd_forwarder "$@" ;;

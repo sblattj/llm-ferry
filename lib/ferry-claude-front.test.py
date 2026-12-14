@@ -22,6 +22,8 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "front"))
+# Never the host's real ~/.config/ferry/lan.json: with it present, off-box test peers would be refused.
+os.environ["FERRY_LAN_FILE"] = "/nonexistent/ferry-test-lan.json"
 
 # Stub the sibling modules BEFORE importing ferry_front so the hook resolves
 # build_headers / ensure_valid_token without litellm, httpx, or a token file.

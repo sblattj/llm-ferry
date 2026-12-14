@@ -25,6 +25,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,8 @@ from unittest import mock  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "front"))
+# Never the host's real ~/.config/ferry/lan.json: with it present, off-box test peers would be refused.
+os.environ["FERRY_LAN_FILE"] = "/nonexistent/ferry-test-lan.json"
 
 from ferry_front import (  # noqa: E402
     LaneCatalogueFilter,
@@ -4025,6 +4028,16 @@ model_list:
 
 
 class TestControlPlaneAndInferenceCoverage(FleetHarness):
+    def setUp(self):
+        super().setUp()
+        # Some tests here arm FERRY_EVENTS=1 and drive requests from
+        # 192.168.1.100. Without a path the tap appends to the live
+        # $TMPDIR/ferry-logs/ferry-events.ndjson, so aim it at a temp file.
+        ev_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, ev_dir, True)
+        FF.reset_tap(os.path.join(ev_dir, "ferry-events.ndjson"))
+        self.addCleanup(FF.reset_tap, None)
+
     def drive_request(self, mw, path, method="POST", raw=b"", headers=None, client=("127.0.0.1", 5000)):
         scope = {"type": "http", "path": path, "method": method,
                  "client": client,

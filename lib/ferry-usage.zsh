@@ -153,6 +153,9 @@ Commands:
   keys               [Host] Per-device client keys: mint, list, revoke, and
                        limit (lanes, requests/min, monthly token budget)
                         ferry keys add <name> | list | revoke <name> | set <name> ...
+  lan                [Host] Let keyed devices from named LAN ranges use the local model
+                       (off by default; the master key and loopback are unchanged)
+                        ferry lan show | on --allow CIDR[,CIDR] [--inflight N] | off
   help [command]     Show this banner, or one command's usage. Every command
                        also answers -h/--help WITHOUT running (ferry reload --help
                        only prints help); 'dash' forwards --help to its script

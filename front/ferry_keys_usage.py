@@ -23,6 +23,7 @@ import math
 import os
 import sqlite3
 import time
+import uuid
 from collections import namedtuple
 
 Verdict = namedtuple("Verdict", "ok reason retry_after")
@@ -34,7 +35,27 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS month (name TEXT NOT NULL, "
     "yyyymm INTEGER NOT NULL, tokens INTEGER NOT NULL, "
     "PRIMARY KEY (name, yyyymm))",
+    # One row per LAN-peer request in flight (keyed LAN peers, issue #16):
+    # acquire() inserts it before upstream, release() deletes it in the
+    # front's `finally`. A row whose worker pid is gone is reaped.
+    "CREATE TABLE IF NOT EXISTS inflight (id TEXT PRIMARY KEY, "
+    "name TEXT NOT NULL, lane TEXT NOT NULL, pid INTEGER NOT NULL, "
+    "started REAL NOT NULL)",
 )
+# Backstop for a row whose release was lost while its worker lives on (the
+# usage DB failed at that moment): no request holds a slot longer than this.
+INFLIGHT_STALE_SECONDS = 6 * 3600
+INFLIGHT_RETRY_AFTER = 2
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError, ValueError):
+        return True   # exists but not ours (EPERM), or unknowable: keep the row
+    return True
 
 
 class UsageError(Exception):
@@ -131,6 +152,66 @@ class Usage:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+        except sqlite3.Error as err:
+            raise UsageError("key usage db %s: %s" % (self.path, err)) from err
+        finally:
+            conn.close()
+
+    def acquire(self, name, lane, key_cap=None, local_cap=None, local_lanes=(),
+                now=None, pid=None, row_id=None):
+        """Take an in-flight slot. Returns (Verdict, row id or None).
+
+        `local_cap` bounds the rows on any of `local_lanes` (every key, every
+        worker) when `lane` is one of them; `key_cap` bounds this key's rows
+        on any lane. Dead workers' rows are reaped first, in the same write
+        transaction, so two workers cannot both take the last slot."""
+        now = self._now(now)
+        pid = os.getpid() if pid is None else pid
+        local_lanes = tuple(local_lanes or ())
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM inflight WHERE started < ?",
+                             (now - INFLIGHT_STALE_SECONDS,))
+                pids = [row[0] for row in
+                        conn.execute("SELECT DISTINCT pid FROM inflight")]
+                for dead in (p for p in pids if p != os.getpid() and not _pid_alive(p)):
+                    conn.execute("DELETE FROM inflight WHERE pid = ?", (dead,))
+                if key_cap is not None:
+                    row = conn.execute("SELECT COUNT(*) FROM inflight WHERE name = ?",
+                                       (name,)).fetchone()
+                    if row[0] >= key_cap:
+                        conn.execute("COMMIT")
+                        return Verdict(False, "concurrency", INFLIGHT_RETRY_AFTER), None
+                if local_cap is not None and lane in local_lanes:
+                    marks = ",".join("?" * len(local_lanes))
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM inflight WHERE lane IN (%s)" % marks,
+                        local_lanes).fetchone()
+                    if row[0] >= local_cap:
+                        conn.execute("COMMIT")
+                        return Verdict(False, "local_inflight", INFLIGHT_RETRY_AFTER), None
+                row_id = row_id or uuid.uuid4().hex
+                conn.execute("INSERT INTO inflight (id, name, lane, pid, started) "
+                             "VALUES (?, ?, ?, ?, ?)",
+                             (row_id, name, str(lane or ""), int(pid), float(now)))
+                conn.execute("COMMIT")
+                return Verdict(True, "", 0), row_id
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        except sqlite3.Error as err:
+            raise UsageError("key usage db %s: %s" % (self.path, err)) from err
+        finally:
+            conn.close()
+
+    def release(self, row_id) -> None:
+        if not row_id:
+            return
+        conn = self._connect()
+        try:
+            conn.execute("DELETE FROM inflight WHERE id = ?", (row_id,))
         except sqlite3.Error as err:
             raise UsageError("key usage db %s: %s" % (self.path, err)) from err
         finally:

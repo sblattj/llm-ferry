@@ -43,6 +43,7 @@ import asyncio
 import hmac
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -50,6 +51,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import uuid
 
 MODEL_LIST_PATHS = frozenset({"/v1/models", "/models"})
 
@@ -934,6 +936,9 @@ LANE_ALIASES = {"orch": "heavy", "orchestrator": "heavy",
 FLEET_HEADER = b"x-ferry-fleet"
 CLIENT_HEADER = b"x-ferry-client"
 FLEET_PATH = "/v1/ferry/fleet"
+# Answered by the front itself (never litellm): what the local lanes offer a
+# peer (context window, peer cap). See LaneCatalogueFilter._info.
+INFO_PATH = "/v1/ferry/info"
 KEYS_ENROLL_PATH = "/v1/ferry/keys/enroll"
 KEYS_ENROLL_MAX_BODY = 64 * 1024
 FLEET_STATE_ENV = "FERRY_FLEETS"
@@ -1565,7 +1570,7 @@ WEBSOCKET_METHOD = "WEBSOCKET"   # the method slot for a websocket upgrade
 DEVICE_KEY_EXACT_ROUTES = {
     "GET": frozenset({"/v1/models", "/models",
                       "/health/liveliness", "/health/liveness",  # ferry-dash probe
-                      FLEET_PATH}),
+                      FLEET_PATH, INFO_PATH}),
     "POST": frozenset({"/v1/chat/completions", "/chat/completions",
                        "/v1/completions", "/completions",
                        "/v1/embeddings", "/embeddings",
@@ -1971,6 +1976,300 @@ async def _charge_tokens(scope, observed) -> None:
         _key_warn(err)
 
 
+# ── keyed LAN peers (issue #16) ─────────────────────────────────────────────
+# ~/.config/ferry/lan.json (FERRY_LAN_FILE), when present, switches the front
+# from "any peer may call bare" to "keyed": every caller that is not provably
+# loopback must come from an `allow` address AND present a valid device key,
+# whose own `sources` (if set) narrow the addresses further. Absent file =
+# policy off, today's behaviour byte for byte: one stat per request, cached
+# on (mtime, size, inode) like KeyCache. A file that exists but cannot be
+# read or validated fails CLOSED for non-loopback callers only.
+LAN_FILE_ENV = "FERRY_LAN_FILE"
+LAN_DEFAULT_LOCAL_INFLIGHT = 2
+LAN_WARN_INTERVAL = 60.0
+LAN_PEER_REFUSED = "peer_not_allowed"
+LAN_KEY_REQUIRED = "device_key_required"
+LAN_POLICY_UNREADABLE = "lan_policy_unreadable"
+INFLIGHT_SCOPE = "ferry.inflight"
+INFLIGHT_JOB_SCOPE = "ferry.inflight_job"
+LAN_POLICY_SCOPE = "ferry.lan_policy"   # set only for a non-loopback caller
+_LAN_CACHE = None
+_LAN_WARNED: dict = {}
+
+
+class LanPolicyError(Exception):
+    """lan.json exists but is unreadable or invalid; peers are refused."""
+
+
+class LanPolicy:
+    __slots__ = ("allow", "peer_local_inflight")
+
+    def __init__(self, allow, peer_local_inflight) -> None:
+        self.allow = tuple(allow)
+        self.peer_local_inflight = peer_local_inflight
+
+
+def lan_path(env=None) -> str:
+    env = os.environ if env is None else env
+    return env.get(LAN_FILE_ENV) or os.path.join(
+        os.path.expanduser("~"), ".config", "ferry", "lan.json")
+
+
+def parse_lan_policy(doc, path) -> LanPolicy:
+    """{"peers": "keyed", "allow": [IP or CIDR, ...], "peer_local_inflight": N}."""
+    if not isinstance(doc, dict) or doc.get("peers") != "keyed":
+        raise LanPolicyError('%s: expected {"peers": "keyed", "allow": [...]}' % path)
+    allow = doc.get("allow")
+    if not isinstance(allow, list):
+        raise LanPolicyError("%s: allow must be a list of IP addresses or CIDRs" % path)
+    nets = []
+    for item in allow:
+        try:
+            nets.append(_keys_module().source_network(item))
+        except (TypeError, ValueError):
+            raise LanPolicyError("%s: allow entry %r is not an IP address or CIDR"
+                                 % (path, item))
+    cap = doc.get("peer_local_inflight", LAN_DEFAULT_LOCAL_INFLIGHT)
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        raise LanPolicyError("%s: peer_local_inflight must be a positive integer" % path)
+    return LanPolicy(nets, cap)
+
+
+class LanCache:
+    """Per-process lan.json, re-read when its (mtime, size, inode) changes.
+
+    lookup() -> None (no file: policy off) or a LanPolicy; raises
+    LanPolicyError for a file that is there but unusable (the error is
+    cached with the signature, so a broken file is not re-read per request)."""
+
+    def __init__(self, path_fn=None) -> None:
+        self._path_fn = path_fn or lan_path
+        self._path = None
+        self._sig = None
+        self._value = None
+
+    def lookup(self):
+        path = self._path_fn()
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            if os.path.lexists(path):
+                # A dangling symlink is a broken policy, not "off": fail closed.
+                raise LanPolicyError("%s is a symlink to nothing" % path)
+            self._path, self._sig, self._value = path, None, None
+            return None
+        except OSError as err:
+            raise LanPolicyError("cannot stat %s: %s" % (path, err)) from err
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if path != self._path or sig != self._sig:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    text = fh.read()
+                try:
+                    doc = json.loads(text)
+                except ValueError as err:
+                    raise LanPolicyError("%s is not valid JSON: %s" % (path, err))
+                value = parse_lan_policy(doc, path)
+            except LanPolicyError as err:
+                value = err
+            except OSError as err:
+                value = LanPolicyError("cannot read %s: %s" % (path, err))
+            self._path, self._sig, self._value = path, sig, value
+        if isinstance(self._value, LanPolicyError):
+            raise self._value
+        return self._value
+
+
+def _lan_cache():
+    global _LAN_CACHE
+    if _LAN_CACHE is None:
+        _LAN_CACHE = LanCache()
+    return _LAN_CACHE
+
+
+def _lan_warn(err, stream=None, clock=None) -> bool:
+    """One stderr line per distinct lan.json error per LAN_WARN_INTERVAL."""
+    try:
+        key = (type(err).__name__, str(err))
+        now = (clock or time.monotonic)()
+        last = _LAN_WARNED.get(key)
+        if last is not None and now - last < LAN_WARN_INTERVAL:
+            return False
+        _LAN_WARNED[key] = now
+        print("ferry-front: lan peers: %s: %s" % key, file=stream or sys.stderr)
+        return True
+    except Exception:
+        return False
+
+
+def is_provably_loopback(scope) -> bool:
+    """A loopback peer with no proxy or tailscale header. Unlike
+    is_host_caller this ignores credentials and X-Ferry-Client: it is about
+    where the bytes came from, not who the caller says it is."""
+    if not _is_loopback_client(scope):
+        return False
+    for key, _ in scope.get("headers") or []:
+        name = bytes(key).lower()
+        if name in _PROXY_HEADERS or name.startswith(b"tailscale-"):
+            return False
+    return True
+
+
+def peer_address(scope):
+    """The TCP peer as an ip_address (IPv4-mapped IPv6 folded to IPv4), or
+    None when there is no usable peer."""
+    client = scope.get("client")
+    if not client:
+        return None
+    try:
+        addr = ipaddress.ip_address(str(client[0]).split("%", 1)[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped or addr
+
+
+def _in_any(addr, nets) -> bool:
+    return addr is not None and any(addr.version == net.version and addr in net
+                                    for net in nets)
+
+
+def lan_policy_refusal(scope, policy):
+    """(status, message, code) refusing this caller, or None to proceed.
+    Called only with the policy on and a caller that is not provably loopback."""
+    addr = peer_address(scope)
+    if not _in_any(addr, policy.allow):
+        return 403, ("this ferry host only serves allowlisted LAN peers; %s is not "
+                     "in lan.json's allow list" % (addr or "this peer")), LAN_PEER_REFUSED
+    entry = scope.get(KEY_ENTRY_SCOPE)
+    if entry is None:
+        return 401, ("this ferry host requires a device key (fk-...) from LAN "
+                     "peers; create one on the host with: ferry keys add <name>"
+                     ), LAN_KEY_REQUIRED
+    sources = entry.get("sources")
+    if sources:
+        keys = _keys_module()
+        nets = []
+        for item in sources:
+            try:
+                nets.append(keys.source_network(item))
+            except (TypeError, ValueError):
+                pass   # validated at load; an unparseable entry admits nothing
+        if not _in_any(addr, nets):
+            return 403, ("ferry device key %r may not be used from %s"
+                         % (entry.get("name"), addr)), LAN_PEER_REFUSED
+    return None
+
+
+def lan_gate(scope):
+    """Policy check for one http/websocket request after authenticate().
+
+    Returns (policy or None, refusal or None). `policy` is None when the
+    policy is off or the caller is provably loopback (no limits apply)."""
+    try:
+        policy = _lan_cache().lookup()
+    except Exception as err:
+        if is_provably_loopback(scope):
+            return None, None
+        _lan_warn(err)
+        return None, (403, "the ferry LAN peer policy (lan.json) is unreadable or "
+                           "invalid, so LAN peers are refused until it is fixed "
+                           "(see the host's front log)", LAN_POLICY_UNREADABLE)
+    if policy is None or is_provably_loopback(scope):
+        return None, None
+    return policy, lan_policy_refusal(scope, policy)
+
+
+def _positive_env(name):
+    try:
+        value = int((os.environ.get(name) or "").strip())
+    except ValueError:
+        return None
+    return value if value >= 1 else None
+
+
+def info_document(entry=None) -> dict:
+    """GET /v1/ferry/info: the local lanes' context window (and peer cap)."""
+    window = _positive_env("FERRY_LOCAL_WINDOW")
+    if window is None:
+        return {"models": {}}
+    cap = _positive_env("FERRY_LOCAL_PEER_CAP")
+    lanes = entry.get("lanes") if entry else None
+    allowed = _keys_module().lane_allowed
+    models = {}
+    for lane in ("local-orch", "local-sub"):
+        if not allowed(lanes, lane, lane):
+            continue
+        models[lane] = {"window": window}
+        if cap is not None:
+            models[lane]["cap"] = cap
+    return {"models": models}
+
+
+def is_local_model(model) -> bool:
+    """A local lane by name, or one of its deployments addressed by id
+    (litellm routes a `model` that equals a deployment's model_info.id
+    straight to it, e.g. local-orch-mlx), so the peer cap cannot be skipped."""
+    return isinstance(model, str) and (model in LOCAL_LANES or model.startswith("local-"))
+
+
+def _inflight_acquire(name, lane, key_cap, local_cap, row_id=None):
+    usage = _usage()
+    try:
+        return usage.acquire(name, lane, key_cap=key_cap, local_cap=local_cap,
+                             local_lanes=tuple(sorted(LOCAL_LANES)), row_id=row_id)
+    except Exception:
+        _usage_forget(usage)
+        raise
+
+
+def _inflight_release(row_id) -> None:
+    """Never raises: a lost release is reaped with its worker (or by age)."""
+    last = None
+    for attempt in range(3):
+        try:
+            usage = _usage()
+            try:
+                usage.release(row_id)
+                return
+            except Exception:
+                _usage_forget(usage)
+                raise
+        except Exception as err:
+            last = err
+            time.sleep(0.2 * (attempt + 1))
+    _key_warn(last)
+
+
+async def _release_inflight(scope) -> None:
+    """Free this request's in-flight slot, if it holds one. Same shape as
+    _charge_tokens: submitted before the first await and shielded, so a
+    client disconnect (task cancel) cannot drop the release."""
+    row_id = scope.pop(INFLIGHT_SCOPE, None)
+    acquire = scope.pop(INFLIGHT_JOB_SCOPE, None)
+    if not row_id:
+        return
+    cancelled = False
+    if acquire is not None:
+        # Let a still-running insert land first (see _key_admit), even through
+        # repeated cancels; the insert is bounded by the DB busy timeout.
+        while not acquire.done():
+            try:
+                await asyncio.shield(acquire)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+    try:
+        job = asyncio.get_running_loop().run_in_executor(
+            None, _inflight_release, row_id)
+        await asyncio.shield(job)
+    except Exception as err:
+        _key_warn(err)
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 _FLEET_WARNED: dict = {}
 FLEET_WARN_INTERVAL = 60.0
 
@@ -2076,6 +2375,19 @@ class LaneCatalogueFilter:
                 code = "route_not_allowed" if message == KEY_ROUTE_REFUSED else None
                 return await self._reply(send, status, key_error_body(
                     scope.get("path", ""), status, message, code=code))
+            # Keyed LAN peers: right after the credential check and before
+            # anything else. Off (no lan.json) costs one stat.
+            policy, refused = lan_gate(scope)
+            if refused is not None:
+                status, message, code = refused
+                if scope.get("type") == "websocket":
+                    return await send({"type": "websocket.close", "code": 1008})
+                return await self._reply(send, status, key_error_body(
+                    scope.get("path", ""), status, message, code=code))
+            if policy is not None:
+                scope[LAN_POLICY_SCOPE] = policy
+        if scope.get("type") == "http" and scope.get("path") == INFO_PATH:
+            return await self._info(scope, send)
         if scope.get("type") == "http" and scope.get("path") == KEYS_ENROLL_PATH:
             return await self._enroll(scope, receive, send)
         # The control plane first: GET /v1/ferry/chains, POST /v1/ferry/reorder,
@@ -2305,14 +2617,43 @@ class LaneCatalogueFilter:
                 return await self.app(scope, receive, send)
         finally:
             try:
-                if tapped is not None:
-                    tapped.finish(False)
-                    # The single charge, after self.app has returned and so
-                    # outside Starlette's stream cancel scope; shielded.
-                    await _charge_tokens(scope, tapped.take_observed())
+                try:
+                    if tapped is not None:
+                        tapped.finish(False)
+                        # The single charge, after self.app has returned and
+                        # so outside Starlette's stream cancel scope; shielded.
+                        await _charge_tokens(scope, tapped.take_observed())
+                finally:
+                    if token is not None:
+                        module.CURRENT_METRICS.reset(token)
             finally:
-                if token is not None:
-                    module.CURRENT_METRICS.reset(token)
+                # A LAN peer's in-flight slot (only when _key_admit took one);
+                # also on an upstream exception or a client disconnect.
+                if scope.get(INFLIGHT_SCOPE):
+                    await _release_inflight(scope)
+
+    async def _info(self, scope, send):
+        """GET /v1/ferry/info, answered here and never forwarded.
+
+        A provably loopback caller needs no credential; anyone else needs a
+        valid device key or the master (authenticate() already ran, and with
+        lan.json on, the gate already refused a non-key peer). Deliberately
+        not _bearer_ok, which passes everyone when no master is configured."""
+        path = INFO_PATH
+        entry = scope.get(KEY_ENTRY_SCOPE)
+        if not is_provably_loopback(scope) and entry is None \
+                and scope.get(KEY_SCOPE) != "master":
+            return await self._reply(send, 401, key_error_body(
+                path, 401, "%s needs a ferry device key or the master key" % path))
+        if scope.get("method", "GET").upper() != "GET":
+            return await self._reply(send, 405, key_error_body(
+                path, 405, "use GET on %s" % path, code="method_not_allowed",
+                openai_type="invalid_request_error"))
+        try:
+            doc = info_document(entry)
+        except Exception as err:
+            return await self._reply(send, 503, key_error_body(path, 503, str(err)))
+        return await self._reply(send, 200, doc)
 
     async def _read_body(self, receive, send):
         """Read a full request body, or reply 400 and return None."""
@@ -2635,6 +2976,53 @@ class LaneCatalogueFilter:
                 "ferry device key %r may not use model %r (allowed lanes: %s)"
                 % (name, requested, ", ".join(lanes or []))))
             return False
+        policy = scope.get(LAN_POLICY_SCOPE)
+        if policy is not None:
+            # Starvation guard for LAN peers (non-loopback, policy on): the
+            # local lanes are shared by every peer, the key's own
+            # concurrency by its requests on any lane. Before the RPM admit,
+            # so a request refused here is not counted against the minute.
+            local = is_local_model(resolved)
+            key_cap = entry.get("concurrency")
+            local_cap = policy.peer_local_inflight if local else None
+            if key_cap is not None or local_cap is not None:
+                # The id is on the scope BEFORE the thread hop: a cancel while
+                # the insert runs still leaves _inference's finally an id to
+                # delete.
+                row_id = scope[INFLIGHT_SCOPE] = uuid.uuid4().hex
+                # The insert runs as a future kept on the scope: a cancel here
+                # does not stop the thread, so the release awaits this future
+                # before it deletes, or it could run first and orphan the row.
+                job = asyncio.get_running_loop().run_in_executor(
+                    None, _inflight_acquire, name,
+                    # One bucket for every local deployment id, so the store's
+                    # local count sees them.
+                    "local-orch" if local and resolved not in LOCAL_LANES else resolved,
+                    key_cap, local_cap, row_id)
+                scope[INFLIGHT_JOB_SCOPE] = job
+                try:
+                    verdict, _ = await asyncio.shield(job)
+                except Exception as err:
+                    _key_warn(err)
+                    await self._reply(send, 503, key_error_body(path, 503,
+                        "the ferry key usage store is unavailable, so device keys "
+                        "are refused until it is fixed (see the host's front log)"))
+                    return False
+                if not verdict.ok:
+                    scope.pop(INFLIGHT_SCOPE, None)   # nothing was inserted
+                    scope.pop(INFLIGHT_JOB_SCOPE, None)
+                    if verdict.reason == "concurrency":
+                        message = ("ferry device key %r already has %s requests in "
+                                   "flight (its concurrency limit)" % (name, key_cap))
+                    else:
+                        message = ("the host's local model is busy with %s LAN peer "
+                                   "requests; retry shortly" % local_cap)
+                    retry = [(b"retry-after",
+                              str(max(1, int(verdict.retry_after))).encode())]
+                    await self._reply(send, 429, key_error_body(path, 429, message,
+                        code="rate_limit_exceeded"), retry)
+                    return False
+                # _inference's finally releases the row, whatever happens next.
         try:
             verdict = await asyncio.to_thread(
                 _usage_admit, name, entry.get("rpm"), entry.get("budget_tokens"))

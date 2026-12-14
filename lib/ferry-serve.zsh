@@ -265,6 +265,9 @@ _ferry_launch_front() {
   # armed" with an empty file forever. It is fail-open and the writes ride a
   # bounded queue off the response path, so on-by-default costs nothing.
   export FERRY_EVENTS="${FERRY_EVENTS:-1}"
+  # The local server's --max-kv-size, so GET /v1/ferry/info can tell a peer the
+  # window. FERRY_LOCAL_PEER_CAP passes through only when the caller set it.
+  export FERRY_LOCAL_WINDOW="$LOCAL_ORCH_MAX_KV"
   # Exposure control is the master key, not the bind; Tailscale serve fronts this port.
   nohup "$py" "$front" \
     --config "$config" \

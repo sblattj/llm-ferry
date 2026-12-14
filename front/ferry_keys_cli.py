@@ -37,6 +37,21 @@ def _lanes(text):
     return lanes
 
 
+def _sources(text):
+    if text == "none":
+        return None
+    sources = [part.strip() for part in text.split(",") if part.strip()]
+    if not sources:
+        raise argparse.ArgumentTypeError(
+            "expected addresses like 192.0.2.10,192.0.2.0/24 or 'none'")
+    for item in sources:
+        try:
+            K.source_network(item)
+        except ValueError:
+            raise argparse.ArgumentTypeError("not an IP address or CIDR: %r" % item)
+    return sources
+
+
 def _expires(text):
     if text == "none":
         return None
@@ -57,6 +72,10 @@ def _parser():
     add.add_argument("--lanes", type=_lanes, default=None, metavar="LANE[,LANE]")
     add.add_argument("--rpm", type=_positive, default=None, metavar="N")
     add.add_argument("--budget-tokens", type=_positive, default=None, metavar="N")
+    add.add_argument("--sources", type=_sources, default=None, metavar="IP[,CIDR]",
+                     help="LAN peers only: the addresses this key may call from")
+    add.add_argument("--concurrency", type=_positive, default=None, metavar="N",
+                     help="LAN peers only: this key's requests in flight at once")
     add.add_argument("--replace", action="store_true",
                      help="rotate an existing key of this name in place "
                           "(a revoked name is reactivated)")
@@ -72,6 +91,10 @@ def _parser():
     setp.add_argument("--lanes", type=_lanes, default=argparse.SUPPRESS)
     setp.add_argument("--rpm", type=_limit, default=argparse.SUPPRESS)
     setp.add_argument("--budget-tokens", type=_limit, default=argparse.SUPPRESS)
+    setp.add_argument("--sources", type=_sources, default=argparse.SUPPRESS,
+                      metavar="IP[,CIDR]|none")
+    setp.add_argument("--concurrency", type=_limit, default=argparse.SUPPRESS,
+                      metavar="N|none")
     return parser
 
 
@@ -89,10 +112,17 @@ def _list():
     except U.UsageError as err:
         print("ferry keys: usage unavailable: %s" % err, file=sys.stderr)
         usage = None
+    # SOURCES and CONCURRENCY (LAN peer limits) are appended only when some
+    # key sets one, so the long-standing columns keep their positions.
+    lan = any(entry.get("sources") or entry.get("concurrency") is not None
+              for entry in doc["keys"])
     rows = [("NAME", "STATUS", "CREATED", "EXPIRES", "LANES", "RPM", "BUDGET",
-             "TOKENS(MONTH)", "REQ(LAST MIN)")]
+             "TOKENS(MONTH)", "REQ(LAST MIN)")
+            + (("SOURCES", "CONCURRENCY") if lan else ())]
     for entry in doc["keys"]:
         used = (usage or {}).get(entry["name"], {"month_tokens": 0, "minute_requests": 0})
+        extra = ((",".join(entry["sources"]) if entry.get("sources") else "any",
+                  _cell(entry.get("concurrency"))) if lan else ())
         rows.append((
             entry["name"], K.status(entry), (entry.get("created") or "-")[:10],
             (entry.get("expires") or "-")[:10],
@@ -100,7 +130,7 @@ def _list():
             _cell(entry.get("rpm")), _cell(entry.get("budget_tokens")),
             "?" if usage is None else str(used["month_tokens"]),
             "?" if usage is None else str(used["minute_requests"]),
-        ))
+        ) + extra)
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     for row in rows:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
@@ -118,6 +148,7 @@ def main(argv=None):
                        and K.find(K.load(), K.normalize_name(args.name)) is not None)
             name, token = K.add(args.name, expires=args.expires, lanes=args.lanes,
                                 rpm=args.rpm, budget_tokens=args.budget_tokens,
+                                sources=args.sources, concurrency=args.concurrency,
                                 replace=args.replace)
             print(token)
             print("ferry keys: %s %r. The key above is shown ONCE; put it in "
@@ -133,10 +164,12 @@ def main(argv=None):
                   % entry["name"], file=sys.stderr)
             return 0
         changes = {field: getattr(args, field)
-                   for field in ("expires", "lanes", "rpm", "budget_tokens")
+                   for field in ("expires", "lanes", "rpm", "budget_tokens",
+                                 "sources", "concurrency")
                    if hasattr(args, field)}
         if not changes:
-            parser.error("set needs at least one of --expires --lanes --rpm --budget-tokens")
+            parser.error("set needs at least one of --expires --lanes --rpm "
+                         "--budget-tokens --sources --concurrency")
         entry = K.update(args.name, **changes)
         print("ferry keys: updated %r." % entry["name"], file=sys.stderr)
         return 0

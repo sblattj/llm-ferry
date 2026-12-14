@@ -12,6 +12,7 @@ ferry keys — per-device client keys (host only).
 Usage:
   ferry keys add <name> [--expires YYYY-MM-DD] [--lanes L1,L2] [--rpm N]
                         [--budget-tokens N] [--replace]
+                        [--sources IP[,CIDR]] [--concurrency N]
                                     Mint a key. It is printed ONCE, alone on
                                     stdout; only its hash is stored.
   ferry keys list                   Every key: status, limits, tokens this
@@ -19,8 +20,12 @@ Usage:
   ferry keys revoke <name>          Refuse the key from the next request on.
   ferry keys set <name> [--expires D|none] [--lanes L1,L2|none]
                         [--rpm N|none] [--budget-tokens N|none]
+                        [--sources IP[,CIDR]|none] [--concurrency N|none]
                                     Change a key's limits; 'none' clears one.
   ferry keys --help                 This message.
+
+--sources limits a key to those caller addresses (IPs or CIDRs); --concurrency
+caps its in-flight requests. Both matter for LAN peers (see: ferry lan).
 
 Budgets are TOKENS (input + output) per calendar month (UTC). A client gets
 its key automatically by re-running client-bootstrap.sh with the master key.

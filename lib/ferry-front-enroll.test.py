@@ -17,6 +17,8 @@ from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "front"))
+# Never the host's real ~/.config/ferry/lan.json: with it present, off-box test peers would be refused.
+os.environ["FERRY_LAN_FILE"] = "/nonexistent/ferry-test-lan.json"
 
 import ferry_front as FF  # noqa: E402
 import ferry_keys as K  # noqa: E402

@@ -20,6 +20,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -31,8 +32,8 @@ SLUG_MAX = 24
 NAME_MAX = 63
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _FIELDS = ("name", "sha256", "created", "expires", "revoked",
-           "lanes", "rpm", "budget_tokens")
-_MUTABLE = ("expires", "lanes", "rpm", "budget_tokens")
+           "lanes", "rpm", "budget_tokens", "sources", "concurrency")
+_MUTABLE = ("expires", "lanes", "rpm", "budget_tokens", "sources", "concurrency")
 # Names the front door already uses as identities: scope["ferry.key"] ==
 # "master" marks the master credential, and "host" is the loopback caller's
 # sticky-fleet identity. A device key by either name would impersonate them.
@@ -107,12 +108,38 @@ def _empty() -> dict:
     return {"version": 1, "keys": []}
 
 
-def _check_limits(lanes, rpm, budget_tokens, err=KeyNameError, where="") -> None:
+def source_network(text):
+    """One `sources` entry as an ip_network: a bare address is a /32 (/128),
+    and a CIDR may carry host bits (strict=False). Raises ValueError."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("expected an IP address or CIDR, got %r" % (text,))
+    return ipaddress.ip_network(text.strip(), strict=False)
+
+
+def _check_sources(sources, err, where) -> None:
+    if sources is None:
+        return
+    ok = isinstance(sources, list) and bool(sources)
+    if ok:
+        try:
+            for item in sources:
+                source_network(item)
+        except (TypeError, ValueError):
+            ok = False
+    if not ok:
+        raise err("%ssources must be null or a non-empty list of IP addresses "
+                  "or CIDRs" % where)
+
+
+def _check_limits(lanes, rpm, budget_tokens, err=KeyNameError, where="",
+                  sources=None, concurrency=None) -> None:
     if lanes is not None and not (
             isinstance(lanes, list) and lanes
             and all(isinstance(x, str) and x for x in lanes)):
         raise err("%slanes must be null or a non-empty list of lane names" % where)
-    for label, value in (("rpm", rpm), ("budget_tokens", budget_tokens)):
+    _check_sources(sources, err, where)
+    for label, value in (("rpm", rpm), ("budget_tokens", budget_tokens),
+                         ("concurrency", concurrency)):
         if value is not None and (not isinstance(value, int)
                                   or isinstance(value, bool) or value < 1):
             raise err("%s%s must be null or a positive integer" % (where, label))
@@ -151,7 +178,9 @@ def _validate(doc, path) -> None:
         seen.add(entry["name"])
         _check_limits(entry.get("lanes"), entry.get("rpm"),
                       entry.get("budget_tokens"), KeyStoreError,
-                      "%s: key %r: " % (path, entry["name"]))
+                      "%s: key %r: " % (path, entry["name"]),
+                      sources=entry.get("sources"),
+                      concurrency=entry.get("concurrency"))
 
 
 def load(path=None) -> dict:
@@ -213,19 +242,22 @@ def find(doc, name):
 
 
 def add(name, *, path=None, expires=None, lanes=None, rpm=None,
-        budget_tokens=None, unique=False, replace=False, now=None, rand=None):
+        budget_tokens=None, sources=None, concurrency=None, unique=False,
+        replace=False, now=None, rand=None):
     """Mint a key. Returns (final name, plaintext token): the ONLY time the
     token exists outside the client.
 
     Collision: `replace` rotates the existing entry in place (new hash, new
     created, revoked cleared) so the old key dies on the next request. Every
-    non-None limit argument (expires, lanes, rpm, budget_tokens) overrides the
+    non-None limit argument (expires, lanes, rpm, budget_tokens, sources,
+    concurrency) overrides the
     kept value; a kept expiry already in the past is cleared, so a rotation
     never mints a key that is dead on arrival. `unique` takes the first free
     `<name>-N`; neither raises."""
     path = path or keys_path()
     base = normalize_name(name)
-    _check_limits(lanes, rpm, budget_tokens)
+    _check_limits(lanes, rpm, budget_tokens, sources=sources,
+                  concurrency=concurrency)
     _check_expires(expires)
     now = now or utcnow()
     with _locked(path):
@@ -238,7 +270,8 @@ def add(name, *, path=None, expires=None, lanes=None, rpm=None,
             entry["created"] = iso(now)
             entry["revoked"] = None
             given = {"expires": expires, "lanes": lanes, "rpm": rpm,
-                     "budget_tokens": budget_tokens}
+                     "budget_tokens": budget_tokens, "sources": sources,
+                     "concurrency": concurrency}
             entry.update({k: v for k, v in given.items() if v is not None})
             if expires is None and status(entry, now) == "expired":
                 entry["expires"] = None
@@ -261,6 +294,7 @@ def add(name, *, path=None, expires=None, lanes=None, rpm=None,
             "name": final, "sha256": hash_token(token), "created": iso(now),
             "expires": expires, "revoked": None, "lanes": lanes,
             "rpm": rpm, "budget_tokens": budget_tokens,
+            "sources": sources, "concurrency": concurrency,
         })
         save(doc, path)
         return final, token
@@ -297,7 +331,8 @@ def update(name, *, path=None, **changes) -> dict:
         merged = dict(entry)
         merged.update(changes)
         _check_limits(merged.get("lanes"), merged.get("rpm"),
-                      merged.get("budget_tokens"))
+                      merged.get("budget_tokens"), sources=merged.get("sources"),
+                      concurrency=merged.get("concurrency"))
         entry.update(changes)
         save(doc, path)
         return dict(entry)

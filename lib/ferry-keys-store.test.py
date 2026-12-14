@@ -98,7 +98,11 @@ class TestAddAndPersist(StoreCase):
         self.assertEqual(doc["version"], 1)
         entry = doc["keys"][0]
         self.assertEqual(set(entry), {"name", "sha256", "created", "expires",
-                                      "revoked", "lanes", "rpm", "budget_tokens"})
+                                      "revoked", "lanes", "rpm", "budget_tokens",
+                                      "sources", "concurrency"})
+        self.assertEqual(set(entry), set(K._FIELDS))
+        self.assertIsNone(entry["sources"])
+        self.assertIsNone(entry["concurrency"])
         self.assertEqual(entry["sha256"], K.hash_token(token))
 
     def test_no_temp_file_is_left_behind(self):

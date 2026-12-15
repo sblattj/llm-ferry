@@ -205,6 +205,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.59.0: serve-proxy listens where you tell it](docs/releases/v1.59.0.md)**: `ferry serve-proxy --bind ADDR` picks the proxy's listen address, so it can serve loopback or one network only; the default stays every network (#19).
 - **[v1.58.0: keyed LAN peers for the local model, and a window info route](docs/releases/v1.58.0.md)**: `ferry lan on --allow CIDR` lets LAN devices use the host's local model with a device key, inside an address allow-list, with a shared in-flight cap; `GET /v1/ferry/info` reports the local model's window (#16).
 - **[v1.57.0: a localhost forwarder gets past macOS Local Network privacy](docs/releases/v1.57.0.md)**: `ferry forwarder install` relays `127.0.0.1` to the host through a launchd job run by Apple's own `perl`, so opencode and Claude Code reach the host when macOS blocks them from the LAN; bootstrap offers it, `ferry opencode` and `ferry claude` use it when it is up, and `ferry status` says when Local Network privacy is the problem (#14).
 - **[v1.56.4: ferry install links the real file, and the wrappers hold no name or key](docs/releases/v1.56.4.md)**: `ferry install` links `~/.local/bin/ferry` to the file you ran (#12); `claude-ferry` and `codex-ferry` look up the client name and key when they run, so `~/.zshrc` holds neither (#13). Clients rerun the setup to get the new wrappers.
@@ -361,6 +362,8 @@ uvx whosaid ...                              # uv/PyPI, huggingface_hub, git, cu
 ```
 
 `ferry env` stays `eval`-able (`--write` persists into `~/.zshrc`, with a backup); HTTPS goes via `CONNECT` tunneling with backpressure, so a CDN pushing a multi-GB model cannot outrun a slower LAN client.
+
+The proxy listens on every network (`0.0.0.0`) by default. `ferry serve-proxy --bind ADDR` limits it to one address: `--bind 127.0.0.1` keeps it on the host, and an interface IP (a ZeroTier or Tailscale address, say) serves only that network.
 
 ## Survive a reboot (host autostart)
 
@@ -545,7 +548,7 @@ Everything runs on your own hardware and network. The front door answers only re
 | `offer [--as NAME] <path>...` / `get <name>` | host / client | Record files for clients (a name collision is refused; `.app` bundles keep their signature; `--selftest` offers a fixture); fetch an offered file/dir by name |
 | `pull <model-id> [--transport http\|hf\|nc]` | client | Pull a model from the host cache (three transports) |
 | `receive` / `send <path> <client-host>` | client / host | Netcat tar stream (default port `9099`) |
-| `serve-hf` / `serve-proxy` / `env [--write]` | host / client | HF pass-through (8096) + HTTP(S) forward proxy (8097); `env` emits the client's proxy exports |
+| `serve-hf` / `serve-proxy [--port P] [--bind ADDR]` / `env [--write]` | host / client | HF pass-through (8096) + HTTP(S) forward proxy (8097, every network unless `--bind` names one address); `env` emits the client's proxy exports |
 | `drop <path>\|--msg <text>` / `pickup <blob>` | any | Encrypted off-LAN transfer (AES-256-CBC + HMAC, openssl) |
 | `opencode [--local\|--cloud] [--key KEY] [--model M] [--small-model SM] [--housekeeper HK] [--super] [--keep N] [--no-default]` | dual | Take the opencode config over: agents pinned to lane names, `general` disabled, `light`/`standard` subagents added, snapshots first. `--key` writes the master key into the configs |
 | `claude [--key KEY] [--wrappers]` | dual | Install the `claude-ferry*` wrappers pointing Claude Code at the ferry endpoint by lane name |

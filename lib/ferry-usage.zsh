@@ -176,7 +176,7 @@ Ferrying models & files across the LAN:
   receive            [Client] Listen for a netcat tar stream  [--port P] [--to DIR]
   send <path> <cli>  [Host] Push a file/dir to a listening client  [--port P]
   serve-hf           [Host] Start EXPERIMENTAL HuggingFace pass-through proxy [--port P] (default $HF_PORT)
-  serve-proxy        [Host] Start a general HTTP(S) forward proxy for client downloads [--port P] (default $PROXY_PORT)
+  serve-proxy        [Host] Start a general HTTP(S) forward proxy for client downloads [--port P] [--bind ADDR] (default $PROXY_PORT on 0.0.0.0)
   tmux [client]      [Host] Attach a tmux session on a client that ran 'ferry expose-tmux'
                        (ssh through the relay, offering the host's ferry key from 'ferry relay')
                        ferry tmux [CLIENT] [--list] [--session NAME] [--user U] [--dir PATH] [--print]

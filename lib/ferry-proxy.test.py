@@ -143,5 +143,93 @@ class ConnectTunnelTest(unittest.TestCase):
         self.assertIn(b" 502 ", hdr.split(b"\r\n", 1)[0])
 
 
+FERRY = os.path.join(REPO, "ferry")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def listen_addrs(port):
+    """The local addresses lsof reports for TCP listeners on `port`."""
+    import subprocess
+    r = subprocess.run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fn"],
+                       capture_output=True, text=True)
+    return sorted({ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n")})
+
+
+class ServeProxyBindTest(unittest.TestCase):
+    """`ferry serve-proxy --bind ADDR` picks the listen address; no --bind keeps
+    the old every-interface listener. Spawns the real built `ferry` with a
+    throwaway $HOME on a free port, then stops only the proxy it started."""
+
+    def setUp(self):
+        import tempfile
+        self.home = tempfile.mkdtemp(prefix="ferry-proxy-bind-")
+        self.port = free_port()
+
+    def tearDown(self):
+        import shutil, signal, subprocess
+        r = subprocess.run(["lsof", "-t", "-nP", "-iTCP:%d" % self.port, "-sTCP:LISTEN"],
+                           capture_output=True, text=True)
+        for pid in r.stdout.split():
+            args = subprocess.run(["ps", "-p", pid, "-o", "args="],
+                                  capture_output=True, text=True).stdout
+            if "ferry-proxy-marker" in args:
+                os.kill(int(pid), signal.SIGTERM)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def serve(self, *extra):
+        import subprocess
+        e = os.environ.copy()
+        e["HOME"] = self.home
+        return subprocess.run(["zsh", FERRY, "serve-proxy", "--port", str(self.port), *extra],
+                              env=e, capture_output=True, text=True, timeout=60)
+
+    def wait_listen(self):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            addrs = listen_addrs(self.port)
+            if addrs:
+                return addrs
+            time.sleep(0.2)
+        return []
+
+    def test_bind_loopback_listens_on_loopback_only(self):
+        r = self.serve("--bind", "127.0.0.1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.wait_listen(), ["127.0.0.1:%d" % self.port])
+        self.assertIn("127.0.0.1", r.stdout)
+        # The bound proxy still tunnels.
+        up = Upstream(payload=b"OK")
+        up.start()
+        cl = connect_via(("127.0.0.1", self.port), up.port)
+        cl.settimeout(10)
+        got = b""
+        while True:
+            d = cl.recv(65536)
+            if not d:
+                break
+            got += d
+        cl.close()
+        self.assertEqual(got, b"OK")
+
+    def test_default_still_listens_on_every_interface(self):
+        r = self.serve()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.wait_listen(), ["*:%d" % self.port])
+
+    def test_bind_without_value_is_an_error_and_starts_nothing(self):
+        r = self.serve("--bind")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--bind", r.stdout + r.stderr)
+        time.sleep(1)
+        self.assertEqual(listen_addrs(self.port), [])
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())

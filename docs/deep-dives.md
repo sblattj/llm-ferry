@@ -741,7 +741,7 @@ Since v1.55.0 `local-orch` and `local-sub` share one Inkling-2-Mini server, so t
 | **8094** | Dedicated `schematron` extraction door: ONLY that lane, served beside the main endpoint (the lane runs off-box, so no GPU) | `ferry up --schematron` |
 | **8095** | LAN share server — client bootstrap, model/file ferry routes, client telemetry | `ferry share` |
 | **8096** | HuggingFace pass-through proxy (experimental) | `ferry serve-hf` |
-| **8097** | General HTTP(S) download forward proxy | `ferry serve-proxy` |
+| **8097** | General HTTP(S) download forward proxy (`--bind ADDR` limits it to one address) | `ferry serve-proxy` |
 | **8098** | Reverse-relay control port — a client dials this to register, then publishes one of its own local ports through the host | `ferry relay` |
 | **8099** | Browser VNC viewer + WebSocket bridge onto ports published with `ferry expose-vnc` | `ferry serve-vnc` |
 | ~~8100~~ | Retired in v1.55.0: the `local-schematron` MLX backend; `schematron` now runs off-box. Still reserved and freed by `ferry down` | (none) |

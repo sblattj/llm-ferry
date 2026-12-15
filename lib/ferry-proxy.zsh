@@ -102,10 +102,21 @@ cmd_serve_proxy() {
     echo "Error: Command 'ferry serve-proxy' is only available on the LLM-Ferry Host Mac."
     exit 1
   fi
-  local port=""
+  local port="" bind_addr="0.0.0.0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --port) port="$2"; shift 2 ;;
+      --port)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "Error: --port needs a value"; exit 1; }
+        port="$2"; shift 2 ;;
+      --bind)
+        [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "Error: --bind needs an address, e.g. --bind 127.0.0.1"; exit 1; }
+        bind_addr="$2"; shift 2 ;;
+      -h|--help)
+        echo "Usage: ferry serve-proxy [--port P] [--bind ADDR]"
+        echo "  --port P      listen port (default $PROXY_PORT)"
+        echo "  --bind ADDR   listen address: 0.0.0.0 (every network, default), 127.0.0.1"
+        echo "                (this host only) or one interface's IP (e.g. a ZeroTier address)"
+        return 0 ;;
       *)      echo "Unknown option: $1"; exit 1 ;;
     esac
   done
@@ -123,18 +134,21 @@ cmd_serve_proxy() {
   echo "           STARTING HTTP(S) DOWNLOAD FORWARD PROXY"
   echo "================================================================="
   echo "Proxy port:  $proxy_port"
+  echo "Bind:        $bind_addr"
   echo "Routes:      uv/PyPI, huggingface_hub, sherpa-onnx/GitHub, git, curl — anything honoring proxy env vars"
   echo "Log:         $proxy_log"
   echo "================================================================="
 
   # A general forward proxy: CONNECT tunneling for HTTPS, plain-HTTP forwarding for GET.
   # The trailing "ferry-proxy-marker" arg is a stable kill sentinel for `ferry down`;
-  # the heredoc only reads argv[1] (the port), so the extra arg is ignored at runtime.
-  nohup python3 - "$proxy_port" "ferry-proxy-marker" <<'PYEOF' > "$proxy_log" 2>&1 & disown
+  # the heredoc reads argv[1] (the port) and argv[3] (the bind address); the
+  # marker stays at argv[2] so `ferry down`'s pattern keeps matching.
+  nohup python3 - "$proxy_port" "ferry-proxy-marker" "$bind_addr" <<'PYEOF' > "$proxy_log" 2>&1 & disown
 import sys, select, socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])   # sys.argv[2] == "ferry-proxy-marker" (kill sentinel, unused)
+BIND = sys.argv[3] if len(sys.argv) > 3 else "0.0.0.0"
 
 
 class Proxy(BaseHTTPRequestHandler):
@@ -212,12 +226,12 @@ class Proxy(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", PORT), Proxy).serve_forever()
+ThreadingHTTPServer((BIND, PORT), Proxy).serve_forever()
 PYEOF
 
   sleep 1
   if lsof -nP -iTCP:"$proxy_port" -sTCP:LISTEN >/dev/null 2>&1; then
-    echo ">>> HTTP download proxy is listening on port $proxy_port. Stop it with: ferry down"
+    echo ">>> HTTP download proxy is listening on $bind_addr:$proxy_port. Stop it with: ferry down"
     echo ">>> On a client run:  eval \"\$(ferry env --host $MDNS_NAME)\""
   else
     echo "WARNING: HTTP proxy did not come up; check the log: $proxy_log"

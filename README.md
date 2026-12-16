@@ -205,6 +205,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.59.1: servers listen at once, and the tests run on every push](docs/releases/v1.59.1.md)**: ferry's HTTP servers stop waiting on a reverse DNS lookup that took 70 s on some Macs before they listened, the test suite runs green from a fresh checkout, and GitHub Actions runs it on every push and pull request (#20).
 - **[v1.59.0: serve-proxy listens where you tell it](docs/releases/v1.59.0.md)**: `ferry serve-proxy --bind ADDR` picks the proxy's listen address, so it can serve loopback or one network only; the default stays every network (#19).
 - **[v1.58.0: keyed LAN peers for the local model, and a window info route](docs/releases/v1.58.0.md)**: `ferry lan on --allow CIDR` lets LAN devices use the host's local model with a device key, inside an address allow-list, with a shared in-flight cap; `GET /v1/ferry/info` reports the local model's window (#16).
 - **[v1.57.0: a localhost forwarder gets past macOS Local Network privacy](docs/releases/v1.57.0.md)**: `ferry forwarder install` relays `127.0.0.1` to the host through a launchd job run by Apple's own `perl`, so opencode and Claude Code reach the host when macOS blocks them from the LAN; bootstrap offers it, `ferry opencode` and `ferry claude` use it when it is up, and `ferry status` says when Local Network privacy is the problem (#14).

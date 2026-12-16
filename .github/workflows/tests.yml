@@ -1,0 +1,44 @@
+# Runs the whole test suite (scripts/run-tests.zsh) on every push and pull
+# request. Before this workflow nothing ran the tests in CI, so seven suites went
+# red on main unseen (#20).
+#
+# macOS, because the suites drive the real macOS tooling ferry uses (zsh, the
+# system sshd, launchd stand-ins, BSD userland). uv supplies the suites' Python
+# deps from requirements-test.txt; Node runs the dashboard checks.
+name: tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    runs-on: macos-latest
+    # The full run is about 15-25 minutes; clientbootstrap and hostreset alone
+    # take up to 14 minutes on a loaded machine.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install tmux
+        # The relay and tmux suites publish and attach tmux sessions.
+        run: brew install tmux
+
+      - name: Run every suite
+        run: zsh scripts/run-tests.zsh

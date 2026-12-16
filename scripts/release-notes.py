@@ -19,7 +19,8 @@ with an optional "llm-ferry " / "release:" / "Release " prefix and a ":" or
        v1.36.0: the schematron extraction lane runs on the host GPU
        release: v1.37.0 — Claude subscription lanes          (commit subject)
        Release v1.33.0: ferry migrate promotes a client into a host
-     all normalised to "vX.Y.Z — <text>".
+     all normalised to "vX.Y.Z: <text>". The title never carries an em dash,
+     even when its source does.
   1. the annotated tag's subject line;
   2. the commit subject;
   3. the H1 of docs/releases/<tag>.md when it names the tag
@@ -65,7 +66,7 @@ def _title_from_line(tag, line):
                + re.escape(tag) + SEP + r'(.+?)\s*$')
     m = re.match(pattern, line.strip(), re.IGNORECASE)
     if m and m.group(1).strip():
-        return f'{tag} — {m.group(1).strip()}'
+        return f'{tag}: {m.group(1).strip()}'
     return None
 
 

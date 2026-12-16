@@ -3,6 +3,7 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
@@ -18,15 +19,15 @@ TAGS = ['v1.9.0', 'v1.10.0', 'v1.36.0', 'v1.37.0', 'v1.36.1']
 class TitleTests(unittest.TestCase):
     def test_release_colon_style(self):
         self.assertEqual(rn.derive_title('v1.37.0', 'release: v1.37.0 — Claude subscription lanes'),
-                         'v1.37.0 — Claude subscription lanes')
+                         'v1.37.0: Claude subscription lanes')
 
     def test_capital_release_style(self):
         self.assertEqual(rn.derive_title('v1.33.0', 'Release v1.33.0: ferry migrate promotes a client into a host'),
-                         'v1.33.0 — ferry migrate promotes a client into a host')
+                         'v1.33.0: ferry migrate promotes a client into a host')
 
     def test_bare_tag_colon_style(self):
         self.assertEqual(rn.derive_title('v1.20.0', 'v1.20.0: Claude Code runs on the ferry backend'),
-                         'v1.20.0 — Claude Code runs on the ferry backend')
+                         'v1.20.0: Claude Code runs on the ferry backend')
 
     def test_subject_for_another_tag_is_not_used(self):
         self.assertEqual(rn.derive_title('v1.37.1', 'release: v1.37.0 — old'), 'v1.37.1')
@@ -34,7 +35,7 @@ class TitleTests(unittest.TestCase):
     def test_falls_back_to_release_doc_heading(self):
         notes = '# llm-ferry v1.35.0 — a dedicated schematron door\n\nbody\n'
         self.assertEqual(rn.derive_title('v1.35.0', 'feat(up): --schematron — the door', notes),
-                         'v1.35.0 — a dedicated schematron door')
+                         'v1.35.0: a dedicated schematron door')
 
     def test_falls_back_to_tag_name(self):
         self.assertEqual(rn.derive_title('v1.36.0', 'feat(schematron): run the lane on the GPU'), 'v1.36.0')
@@ -47,37 +48,37 @@ class AnnotatedTagTests(unittest.TestCase):
     def test_llm_ferry_prefix_em_dash(self):
         self.assertEqual(rn.derive_title('v1.33.0', 'Release v1.33.0: ferry migrate promotes a client into a host',
                                          '', 'llm-ferry v1.33.0 — Promote a client into a host'),
-                         'v1.33.0 — Promote a client into a host')
+                         'v1.33.0: Promote a client into a host')
 
     def test_llm_ferry_prefix_colon(self):
         self.assertEqual(rn.derive_title('v1.32.0', 'feat: x', '',
                                          'llm-ferry v1.32.0: OpenCode learns how to use the goal plugin'),
-                         'v1.32.0 — OpenCode learns how to use the goal plugin')
+                         'v1.32.0: OpenCode learns how to use the goal plugin')
 
     def test_bare_tag_colon(self):
         self.assertEqual(rn.derive_title('v1.36.0', 'feat(schematron): run the lane', '',
                                          'v1.36.0: the schematron extraction lane runs on the host GPU'),
-                         'v1.36.0 — the schematron extraction lane runs on the host GPU')
+                         'v1.36.0: the schematron extraction lane runs on the host GPU')
 
     def test_bare_tag_em_dash(self):
         self.assertEqual(rn.derive_title('v1.9.0', 'x', '', 'v1.9.0 — /v1/models advertises lanes only'),
-                         'v1.9.0 — /v1/models advertises lanes only')
+                         'v1.9.0: /v1/models advertises lanes only')
 
     def test_tag_message_beats_commit_subject_and_doc(self):
         self.assertEqual(rn.derive_title('v1.0.0', 'release: v1.0.0 — from commit', '# v1.0.0 — from doc\n',
                                          'v1.0.0: from tag'),
-                         'v1.0.0 — from tag')
+                         'v1.0.0: from tag')
 
     def test_tag_message_not_naming_the_tag_falls_through(self):
         # v1.35.0's real tag message; the notes-file H1 supplies the title.
         self.assertEqual(rn.derive_title('v1.35.0', 'feat(up): --schematron', '# llm-ferry v1.35.0 — a dedicated schematron door\n',
                                          'ferry up --schematron: the extraction lane on its own door (:8094)'),
-                         'v1.35.0 — a dedicated schematron door')
+                         'v1.35.0: a dedicated schematron door')
 
     def test_subject_only_tag_message_falls_through(self):
         # "v1.8.0" alone carries no title text.
         self.assertEqual(rn.derive_title('v1.8.0', 'release: v1.8.0 — commit title', '', 'v1.8.0'),
-                         'v1.8.0 — commit title')
+                         'v1.8.0: commit title')
 
     def test_tag_body_is_first_notes_source(self):
         tag_body = 'What shipped.\n\nClaude-Session-Id: bcc93dc5-e7b5\n'
@@ -141,13 +142,13 @@ class RealRepoTests(unittest.TestCase):
 
     def test_known_titles(self):
         # v1.37.0 is lightweight in origin; the commit subject supplies it.
-        self.assertEqual(self.run_cli('title', 'v1.37.0').stdout.strip(), 'v1.37.0 — Claude subscription lanes')
+        self.assertEqual(self.run_cli('title', 'v1.37.0').stdout.strip(), 'v1.37.0: Claude subscription lanes')
 
     def test_annotated_tag_title_when_annotated_locally(self):
         kind = subprocess.run(['git', 'cat-file', '-t', 'v1.33.0'], cwd=HERE, capture_output=True, text=True)
         if kind.stdout.strip() != 'tag':
             self.skipTest('v1.33.0 is not annotated here; run `git fetch --tags --force origin`')
-        self.assertEqual(self.run_cli('title', 'v1.33.0').stdout.strip(), 'v1.33.0 — Promote a client into a host')
+        self.assertEqual(self.run_cli('title', 'v1.33.0').stdout.strip(), 'v1.33.0: Promote a client into a host')
 
     def test_lightweight_tag_has_no_tag_message(self):
         kind = subprocess.run(['git', 'cat-file', '-t', 'v1.37.0'], cwd=HERE, capture_output=True, text=True)
@@ -158,6 +159,57 @@ class RealRepoTests(unittest.TestCase):
 
     def test_usage_error(self):
         self.assertEqual(self.run_cli('bogus').returncode, 2)
+
+
+class NoEmDashInTitleTests(unittest.TestCase):
+    """The published title never carries an em dash (U+2014), whatever the
+    separator in the tag message, commit subject or release doc it came from.
+    Runs the real CLI in a scratch repo, so it needs no tags in this checkout."""
+
+    STYLES = {
+        'v2.0.0': ('annotated', 'llm-ferry v2.0.0 \u2014 em dash tag message'),
+        'v2.0.1': ('annotated', 'v2.0.1 \u2013 en dash tag message'),
+        'v2.0.2': ('annotated', 'v2.0.2: colon tag message'),
+        'v2.0.3': ('lightweight', 'release: v2.0.3 \u2014 em dash commit subject'),
+        'v2.0.4': ('lightweight', 'Release v2.0.4 - hyphen commit subject'),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        import tempfile
+        cls.tmp = tempfile.mkdtemp(prefix='release-notes-')
+        root = Path(cls.tmp)
+        (root / 'scripts').mkdir()
+        shutil.copy(HERE / 'release-notes.py', root / 'scripts' / 'release-notes.py')
+        env = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid',
+               'PATH': __import__('os').environ['PATH'], 'HOME': cls.tmp}
+        git = lambda *a: subprocess.run(['git', '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false',
+                                         '-c', 'tag.gpgsign=false', *a], cwd=root, env=env,
+                                        check=True, capture_output=True, text=True)
+        git('init', '-q')
+        for tag, (kind, line) in cls.STYLES.items():
+            git('commit', '-q', '--allow-empty', '-m', line if kind == 'lightweight' else 'work for ' + tag)
+            if kind == 'annotated':
+                git('tag', '-a', tag, '-m', line + '\n\nbody of ' + tag)
+            else:
+                git('tag', tag)
+        cls.script = root / 'scripts' / 'release-notes.py'
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_titles_use_a_colon_and_no_em_dash(self):
+        for tag, (_, line) in self.STYLES.items():
+            with self.subTest(tag=tag, source=line):
+                out = subprocess.run(['python3', str(self.script), 'title', tag],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+                self.assertNotIn('\u2014', out)
+                text = re.split(r'\s*(?:\u2014|\u2013|-|:)\s*', line.split(tag, 1)[1], maxsplit=1)[1]
+                self.assertEqual(out, f'{tag}: {text}')
 
 
 if __name__ == '__main__':

@@ -136,6 +136,12 @@ class RelayTest(unittest.TestCase):
         e["HOME"] = self.home
         e["TMPDIR"] = self.tmp
         e.pop("FERRY_RELAY_TOKEN", None)
+        # zsh reads its startup files from $ZDOTDIR before $HOME. Inherited, the
+        # caller's .zshenv runs in every child `zsh ferry ...` despite the
+        # throwaway HOME, and one that prepends its own bin directory puts that
+        # machine's tools back on a PATH a test deliberately stripped (the
+        # tmux-not-on-PATH case then saw a tmux and never reached its check).
+        e.pop("ZDOTDIR", None)
         return e
 
     def ferry(self, *args, capture=True):

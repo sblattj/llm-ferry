@@ -751,17 +751,16 @@ Since v1.55.0 `local-orch` and `local-sub` share one Inkling-2-Mini server, so t
 
 ## Test suite detail
 
-Run every Python suite, the dashboard JavaScript checks, and the generated CLI guard from the repository root. Python tests use stdlib `unittest`; integration cases can invoke the project's command-line dependencies such as zsh and OpenSSL. The UI checks use Node.js.
+Run every Python suite, the dashboard JavaScript checks, and the generated CLI guard from the repository root with one command. Python tests use `unittest`; a few import PyYAML, the one third-party module they need, which `requirements-test.txt` declares. The runner gives each suite that module through uv, so a fresh checkout needs only uv, zsh and Node.js; integration cases can also invoke command-line dependencies such as OpenSSL.
 
 ```bash
-for suite in lib/*.test.py observ/*.test.py scripts/*.test.py; do
-  python3 "$suite" || exit 1
-done
-node lib/ferry-dashui.test.mjs
-zsh build.zsh --check
+scripts/run-tests.zsh                            # build check, every Python suite, UI checks
+scripts/run-tests.zsh lib/ferry-relay.test.py    # just the suites named
 ```
 
-Each Python suite is also runnable on its own. The ChatGPT compatibility and usage-hook suites exercise installed LiteLLM adapters when available; their installed-adapter cases skip when LiteLLM is absent. Optionally rerun both with the host's LiteLLM Python environment:
+Suites run one at a time with no per-suite time cap: clientbootstrap and hostreset take ten minutes or more on a loaded machine, and a runner with a short cap reports that as a failure.
+
+Each Python suite is also runnable on its own, with its deps: `uv run --no-project --with-requirements requirements-test.txt python lib/ferry-serve.test.py`. The ChatGPT compatibility and usage-hook suites exercise installed LiteLLM adapters when available; their installed-adapter cases skip when LiteLLM is absent. Optionally rerun both with the host's LiteLLM Python environment:
 
 ```bash
 "$(uv tool dir)/litellm/bin/python" lib/ferry-chatgpt-compat.test.py

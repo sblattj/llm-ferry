@@ -584,8 +584,7 @@ Issues and PRs are welcome — [open an issue](https://github.com/sblattj/llm-fe
 
 ```bash
 ./build.zsh --check    # regenerate ./ferry from lib/ferry-*.zsh; fail on drift
-for suite in lib/*.test.py observ/*.test.py scripts/*.test.py; do python3 "$suite" || exit 1; done
-node lib/ferry-dashui.test.mjs
+scripts/run-tests.zsh  # every suite; Python ones through uv with requirements-test.txt
 ```
 
 How the suites are designed — real embedded Python against a throwaway `$HOME`, the client-scope end-to-end runs — is in [Deep dives](docs/deep-dives.md#test-suite-detail).

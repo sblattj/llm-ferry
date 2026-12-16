@@ -1,0 +1,6 @@
+# Third-party modules the test suites import. scripts/run-tests.zsh runs every
+# Python suite with these through uv, so a fresh checkout needs only uv:
+#   uv run --no-project --with-requirements requirements-test.txt python lib/<suite>.test.py
+# LiteLLM is deliberately absent: the suites that touch it skip their
+# installed-adapter cases without it (see docs/deep-dives.md, Test suite detail).
+pyyaml>=6

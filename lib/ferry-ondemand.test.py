@@ -304,8 +304,15 @@ class TestFailures(Harness):
         self.assertEqual(self.status()["state"], "stopped")
 
     def test_foreign_port_holder_is_refused_not_killed(self):
-        stranger = subprocess.Popen([sys.executable, "-m", "http.server", str(self.bport), "--bind", "127.0.0.1"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # A bare listener, not `python -m http.server`: that one resolves the
+        # host name before it listens, 70 s on a macOS CI runner.
+        stranger = subprocess.Popen(
+            [sys.executable, "-c",
+             "import socket, sys, time\n"
+             "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+             "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(16); time.sleep(3600)",
+             str(self.bport)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.extra.append(stranger.pid)
         self.assertTrue(wait_for(lambda: self._listening(self.bport), 10))
         self.launch()

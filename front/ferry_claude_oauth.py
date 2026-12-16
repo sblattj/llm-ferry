@@ -41,6 +41,17 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socketserver
+
+# HTTPServer.server_bind calls socket.getfqdn(host) before it listens: a reverse
+# lookup that macOS sends through mDNS even for 127.0.0.1, and that can stall
+# for over a minute (70 s on a CI runner) while the port stays closed. Nothing
+# here reads server_name, so bind without the lookup.
+class NoLookupHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
@@ -344,7 +355,7 @@ def run_callback_server(state: str, timeout: float = CALLBACK_TIMEOUT) -> str:
             pass
 
     try:
-        server = HTTPServer((CALLBACK_HOST, CALLBACK_PORT), Handler)
+        server = NoLookupHTTPServer((CALLBACK_HOST, CALLBACK_PORT), Handler)
     except OSError as exc:
         raise OAuthError(
             f"cannot bind {CALLBACK_HOST}:{CALLBACK_PORT} for the OAuth "

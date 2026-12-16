@@ -649,6 +649,42 @@ class TestOfferedPayloads(unittest.TestCase):
         self.assertIn("hello.txt", self.members(body))
 
 
+class TestSlowReverseDnsDoesNotDelayListening(unittest.TestCase):
+    """The share server binds 0.0.0.0. Stock HTTPServer.server_bind resolves
+    socket.getfqdn("0.0.0.0") before it listens, which since Python 3.12 is a
+    reverse lookup of this machine's own name; where DNS never answers it (70 s
+    on a CI runner) the port stays closed and `ferry ensure` gives up. Here
+    gethostbyaddr sleeps 30 s, and the server must still listen within 5 s."""
+
+    def test_listens_while_reverse_dns_hangs(self):
+        d = tempfile.mkdtemp(prefix="ferry-share-dns-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with open(os.path.join(d, "sitecustomize.py"), "w") as f:
+            f.write("import socket, time\n"
+                    "def _slow(*a, **k):\n"
+                    "    time.sleep(30)\n"
+                    "    raise socket.herror('stub: no reverse DNS')\n"
+                    "socket.gethostbyaddr = _slow\n")
+        server_py = os.path.join(d, "_server.py")
+        with open(server_py, "w") as f:
+            f.write(extract_embedded_server())
+        port = free_port()
+        env = dict(os.environ, PYTHONPATH=d)
+        proc = subprocess.Popen([sys.executable, server_py, str(port), d, "ferry-share-marker"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        deadline = time.time() + 5
+        up = False
+        while time.time() < deadline and not up:
+            with socket.socket() as c:
+                c.settimeout(0.2)
+                up = c.connect_ex(("127.0.0.1", port)) == 0
+            if not up:
+                time.sleep(0.1)
+        self.assertTrue(up, "share server did not listen within 5 s while reverse DNS hangs")
+
+
 if __name__ == "__main__":
     if not os.path.exists(FERRY):
         sys.exit("built ./ferry not found — run ./build.zsh first")

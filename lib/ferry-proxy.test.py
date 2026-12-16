@@ -27,7 +27,11 @@ SRC = os.environ.get("FERRY_PROXY_SRC") or os.path.join(REPO, "lib", "ferry-prox
 def load_proxy_class():
     src = open(SRC).read()
     start = src.index("import sys, select, socket")
-    end = src.rindex("ThreadingHTTPServer((")
+    # The serving line; FERRY_PROXY_SRC may point at a source from before the
+    # server subclass that skips the FQDN lookup.
+    end = src.rfind("NoLookupHTTPServer((")
+    if end < 0:
+        end = src.rindex("ThreadingHTTPServer((")
     code = textwrap.dedent(src[start:end]).replace("PORT = int(sys.argv[1])", "PORT = 0")
     ns = {"__name__": "ferry_proxy_under_test"}
     exec(compile(code, SRC, "exec"), ns)

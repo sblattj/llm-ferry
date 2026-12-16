@@ -41,6 +41,17 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+# HTTPServer.server_bind calls socket.getfqdn(host) before it listens: a reverse
+# lookup that macOS sends through mDNS even for 127.0.0.1, and that can stall
+# for over a minute (70 s on a CI runner) while the port stays closed. Nothing
+# here reads server_name, so bind without the lookup.
+class NoLookupThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 BUILD_VERSION = "1"
 POLL_INTERVAL_SECONDS = 5.0     # cache the litellm calls so a 15s VM scrape doesn't hammer :8090
@@ -677,7 +688,7 @@ def main(argv=None, serve=True):
     args = parse_args(argv)
     collector, logpath = build_collector(args)
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(collector))
+        srv = NoLookupThreadingHTTPServer(("127.0.0.1", args.port), make_handler(collector))
     except OSError as e:
         raise SystemExit("ferry-metrics-exporter: cannot bind 127.0.0.1:%d (%s). Try --port."
                          % (args.port, e))

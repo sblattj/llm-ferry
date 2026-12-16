@@ -15,6 +15,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -50,10 +51,11 @@ class TmuxTestBase(unittest.TestCase):
         with open(self.state_path, "w") as f:
             json.dump(obj, f)
 
-    def ferry(self, *args):
+    def ferry(self, *args, env=None):
         e = os.environ.copy()
         e["HOME"] = self.home
         e["TMPDIR"] = self.tmp
+        e.update(env or {})
         return subprocess.run(["zsh", FERRY, *args], env=e, capture_output=True,
                               text=True, timeout=60)
 
@@ -348,11 +350,41 @@ class TmuxRemotePathTest(TmuxTestBase):
 
 
 class StatusReportsTmuxTest(TmuxTestBase):
+    """cmd_status lists tmux clients only while the relay is up (a state file
+    left over from before a reboot would otherwise read as live clients). The
+    relay counts as up when a process holding FERRY_RELAY_PORT carries
+    ferry-relay-marker in its argv, so each case sets that port itself rather
+    than reading whatever this machine has on the default 8098."""
+
+    def free_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def stand_in_relay(self):
+        port = self.free_port()
+        code = ("import socket, sys, time\n"
+                "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(); print('up', flush=True)\n"
+                "time.sleep(120)\n")
+        p = subprocess.Popen([sys.executable, "-c", code, str(port), "ferry-relay-marker"],
+                             stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait, 10)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "up")
+        return port
+
     def test_status_hints_ferry_tmux_for_a_tmux_entry(self):
         self.write_state({"8101": entry("laptop")})
-        # cmd_status's tmux block reads the state file alone; no relay need be up.
-        r = self.ferry("status")
+        port = self.stand_in_relay()
+        r = self.ferry("status", env={"FERRY_RELAY_PORT": str(port)})
         self.assertIn("ferry tmux laptop", r.stdout)
+
+    def test_status_skips_the_tmux_list_while_the_relay_is_down(self):
+        self.write_state({"8101": entry("laptop")})
+        r = self.ferry("status", env={"FERRY_RELAY_PORT": str(self.free_port())})
+        self.assertNotIn("ferry tmux laptop", r.stdout)
+        self.assertIn("tmux client list skipped", r.stdout)
 
     def test_status_without_tmux_entries_prints_no_tmux_hint(self):
         self.write_state({"4290": entry("dev", kind="tcp")})

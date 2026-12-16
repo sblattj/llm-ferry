@@ -67,6 +67,18 @@ cmd_serve_vnc() {
   exec python3 - "$vnc_port" "$bind_addr" "$RELAY_STATE_FILE" "$NOVNC_DIR" "$marker" <<'PYEOF'
 import base64, hashlib, html, json, os, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+# HTTPServer.server_bind calls socket.getfqdn(host) before it listens. For
+# 0.0.0.0 that is a reverse DNS lookup of this machine's own name, which stalls
+# for over a minute where DNS never answers it (70 s on a CI runner), so the
+# port stays closed and every caller waiting on it gives up. Nothing here reads
+# server_name, so bind without the lookup.
+class NoLookupHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 from urllib.parse import unquote
 
 PORT, BIND, STATE_FILE, NOVNC_DIR = int(sys.argv[1]), sys.argv[2], sys.argv[3], os.path.realpath(sys.argv[4])
@@ -299,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             log(f"bridge closed 127.0.0.1:{port}")
 
-class Server(ThreadingHTTPServer):
+class Server(NoLookupHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 

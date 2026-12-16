@@ -4,7 +4,9 @@
 #
 # macOS, because the suites drive the real macOS tooling ferry uses (zsh, the
 # system sshd, launchd stand-ins, BSD userland). uv supplies the suites' Python
-# deps from requirements-test.txt; Node runs the dashboard checks.
+# deps from requirements-test.txt; Node runs the dashboard checks. Nothing is
+# skipped for the runner: the cases that need a real client binary (codex,
+# copilot) or LiteLLM already skip themselves and say so in the log.
 name: tests
 
 on:
@@ -23,9 +25,9 @@ concurrency:
 jobs:
   suite:
     runs-on: macos-latest
-    # The full run is about 15-25 minutes; clientbootstrap and hostreset alone
-    # take up to 14 minutes on a loaded machine.
-    timeout-minutes: 60
+    # Suites run one at a time; clientbootstrap and vnc alone take about 10
+    # minutes each on a hosted runner, and the whole run about an hour.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 

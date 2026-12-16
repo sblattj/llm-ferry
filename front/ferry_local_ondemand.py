@@ -43,6 +43,17 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+# HTTPServer.server_bind calls socket.getfqdn(host) before it listens: a reverse
+# lookup that macOS sends through mDNS even for 127.0.0.1, and that can stall
+# for over a minute (70 s on a CI runner) while the port stays closed. Nothing
+# here reads server_name, so bind without the lookup.
+class NoLookupThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 MARKER = "ferry-local-ondemand-marker"
 HOP_BY_HOP = {
@@ -568,7 +579,7 @@ def main(argv=None):
     # requests (the front runs several workers) would get connection resets.
     ThreadingHTTPServer.request_queue_size = 256
     try:
-        server = ThreadingHTTPServer((a.host, a.port), make_handler(backend, a.model_id))
+        server = NoLookupThreadingHTTPServer((a.host, a.port), make_handler(backend, a.model_id))
     except OSError as e:
         log("cannot listen on %s:%d: %s" % (a.host, a.port, e))
         return 1

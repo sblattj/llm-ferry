@@ -145,7 +145,11 @@ class Harness(unittest.TestCase):
              "--backend-log", os.path.join(self.tmp, "backend.log"),
              "--", self.bin, "--model", "x", "--host", "127.0.0.1", "--port", str(self.bport)],
             stdout=self.log, stderr=subprocess.STDOUT, env=env)
-        self.assertTrue(wait_for(lambda: self._listening(self.port), 10), "supervisor never listened")
+        if not wait_for(lambda: self._listening(self.port), 10):
+            self.log.flush()
+            with open(os.path.join(self.tmp, "sup.log")) as f:
+                self.fail("supervisor never listened on :%d (alive=%s); its log:\n%s"
+                          % (self.port, self.sup.poll() is None, f.read()))
 
     def tearDown(self):
         if getattr(self, "sup", None) and self.sup.poll() is None:

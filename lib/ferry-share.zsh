@@ -101,6 +101,18 @@ cmd_share() {
   nohup python3 - "$target_port" "$APP_DIR" "ferry-share-marker" <<'PYEOF' > "$SHARE_LOG" 2>&1 & disown
 import sys, os, socket, subprocess, json, tarfile, glob
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+# HTTPServer.server_bind calls socket.getfqdn(host) before it listens. For
+# 0.0.0.0 that is a reverse DNS lookup of this machine's own name, which stalls
+# for over a minute where DNS never answers it (70 s on a CI runner), so the
+# port stays closed and every caller waiting on it gives up. Nothing here reads
+# server_name, so bind without the lookup.
+class NoLookupHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 port = int(sys.argv[1])
 directory = sys.argv[2]
@@ -263,7 +275,7 @@ class DynamicHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 handler = lambda *a, **kw: DynamicHandler(*a, directory=directory, **kw)
-ThreadingHTTPServer(('0.0.0.0', port), handler).serve_forever()
+NoLookupHTTPServer(('0.0.0.0', port), handler).serve_forever()
 PYEOF
 
   echo ">>> Sharing server running in background. Log: $SHARE_LOG"

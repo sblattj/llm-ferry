@@ -86,9 +86,17 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps({"pid": os.getpid(), "echo": req.get("messages")}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
-ThreadingHTTPServer.daemon_threads = True
-ThreadingHTTPServer.request_queue_size = 256  # like uvicorn's backlog, not socketserver's 5
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256  # like uvicorn's backlog, not socketserver's 5
+
+    def server_bind(self):
+        # Skip HTTPServer's getfqdn: on a macOS CI runner it waits on mDNS
+        # for 70 s, longer than the supervisor's readiness window here.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+Server(("127.0.0.1", port), H).serve_forever()
 '''
 
 

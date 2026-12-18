@@ -65,6 +65,10 @@ Commands:
   reload             [Host] Restart ONLY the litellm front door (re-reads the
                        route config); the GPU lanes stay warm. The fast path for
                        editing ~/.config/ferry/litellm.yaml.
+  reload-local       [Host] Restart ONLY the local model's on-demand supervisor
+                       (re-reads LOCAL_ORCH_* from ferry-core.zsh and
+                       ~/.config/ferry/secrets.env); the front door and the cloud
+                       lanes stay up. Waits, bounded, until nothing is in flight.
   status             [Dual] Show server listeners, active models, and client test commands
                        [--advertise auto|lan|zerotier|IPv4] picks the Blink/iOS ssh line address
   update             [Dual] Catch this machine up. Detects host vs client from

@@ -267,7 +267,8 @@ _ferry_launch_front() {
   export FERRY_EVENTS="${FERRY_EVENTS:-1}"
   # The local server's --max-kv-size, so GET /v1/ferry/info can tell a peer the
   # window. FERRY_LOCAL_PEER_CAP passes through only when the caller set it.
-  export FERRY_LOCAL_WINDOW="$LOCAL_ORCH_MAX_KV"
+  # LOCAL_ORCH_PEER_WINDOW, when set, reports a smaller window than the server's.
+  export FERRY_LOCAL_WINDOW="${LOCAL_ORCH_PEER_WINDOW:-$LOCAL_ORCH_MAX_KV}"
   # Exposure control is the master key, not the bind; Tailscale serve fronts this port.
   nohup "$py" "$front" \
     --config "$config" \
@@ -350,6 +351,7 @@ _ferry_stop_litellm() {
 
 # _ferry_launch_local_ondemand <label> <port> <backend_port> <log> <backend_log>
 #                              <model> <draft|""> <kv_bits> <max_kv> <max_seqs> <apc_blocks> [draft_block]
+#                              [checkpoint_entries] [checkpoint_interval] [apc_memory_gb]
 # Put the local lane on <port> ON DEMAND (#8). What starts now is a small
 # stdlib supervisor (front/ferry_local_ondemand.py) that holds no model: the
 # first inference request makes it start mlx_vlm.server on the INTERNAL
@@ -362,6 +364,7 @@ _ferry_stop_litellm() {
 _ferry_launch_local_ondemand() {
   local label="$1" port="$2" backend_port="$3" log="$4" backend_log="$5"
   local model="$6" draft="$7" kv_bits="$8" max_kv="$9" max_seqs="${10}" apc_blocks="${11}" draft_block="${12:-}"
+  local ckpt_entries="${13:-}" ckpt_interval="${14:-}" apc_mem_gb="${15:-}"
   local py
   py="$(command -v python3 2>/dev/null)" || py=""
   if [[ -z "$py" ]]; then
@@ -373,6 +376,12 @@ _ferry_launch_local_ondemand() {
   # inherit this env, so the pool size reaches the server whenever it starts.
   export APC_ENABLED=1
   [[ -n "$apc_blocks" ]] && export APC_NUM_BLOCKS="$apc_blocks"
+  # Snapshot slots, the in-between snapshot interval (0 = off) and the snapshot
+  # memory limit (LOCAL_ORCH_CHECKPOINT_* in ferry-core.zsh). Empty keeps
+  # mlx-vlm's own default.
+  [[ -n "$ckpt_entries" ]]  && export APC_CHECKPOINT_ENTRIES="$ckpt_entries"
+  [[ -n "$ckpt_interval" ]] && export APC_CHECKPOINT_INTERVAL_TOKENS="$ckpt_interval"
+  [[ -n "$apc_mem_gb" ]]    && export APC_MEMORY_MAX_GB="$apc_mem_gb"
 
   # Internal backend behind the supervisor: loopback bind is all it needs.
   # Binding 0.0.0.0 exposed unauthenticated inference to the LAN.
@@ -394,6 +403,7 @@ _ferry_launch_local_ondemand() {
   echo "        idle   stops after ${LOCAL_IDLE_SECS}s with nothing in flight (FERRY_LOCAL_IDLE_SECS)"
   echo "        start  bounded at ${LOCAL_START_TIMEOUT}s (FERRY_LOCAL_START_TIMEOUT)"
   echo "        draft=${draft:-none}${draft:+ block=${draft_block:-model default}}  KV gov kv-bits=${kv_bits:-off} max-kv=${max_kv:-off} seqs=${max_seqs:-off} apc-blocks=${apc_blocks:-off}"
+  echo "        snapshots slots=${ckpt_entries:-default} interval=${ckpt_interval:-default} memory-gb=${apc_mem_gb:-default}"
   echo "        log    $log (supervisor), $backend_log (server)"
   _ferry_free_port "$backend_port"
   _ferry_reset_log "$log"
@@ -757,7 +767,8 @@ cmd_up() {
       "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
       "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
-      "$LOCAL_DRAFT_BLOCK_ORCH"
+      "$LOCAL_DRAFT_BLOCK_ORCH" \
+      "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
 
     # litellm does NOT probe its backends at boot, so the front door comes up
     # right away. A local-orch/local-sub call while the model is unloaded waits
@@ -812,7 +823,8 @@ cmd_up() {
       "$LOCAL_LOG" "$LOG_DIR/local-orch-$LOCAL_ORCH_BACKEND_PORT.log" \
       "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
       "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
-      "$LOCAL_DRAFT_BLOCK_ORCH"
+      "$LOCAL_DRAFT_BLOCK_ORCH" \
+      "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
     _ferry_wait_http "http://127.0.0.1:$target_port/ferry/local" "local-orch (on demand)" 30 || true
 
   elif [[ "$LAUNCH_MODE" == "cloud" ]]; then
@@ -1161,6 +1173,59 @@ cmd_reload() {
     || echo "       (not answering yet — check $cloud_log)"
   echo "    GPU lanes untouched. Full stack restart: ferry down && ferry up"
   echo "================================================================="
+}
+
+# cmd_reload_local: restart ONLY the local lane's on-demand supervisor (and
+# with it the mlx_vlm.server it guards), so a changed LOCAL_ORCH_* setting
+# (window, snapshot slots, ...) takes effect without touching the front door or
+# any cloud lane. It waits (bounded by FERRY_RELOAD_LOCAL_WAIT, default 300 s)
+# until the supervisor reports nothing in flight, so no request is cut off, and
+# it refuses when $LOCAL_ORCH_PORT is held by anything but ferry's supervisor.
+cmd_reload_local() {
+  if (( CLIENT_MODE )); then
+    echo "Error: Command 'ferry reload-local' is only available on the LLM-Ferry Host Mac."
+    exit 1
+  fi
+  local port="$LOCAL_ORCH_PORT" holder="" rc=0 waited=0 bound="${FERRY_RELOAD_LOCAL_WAIT:-300}" st="" pid=""
+  holder=$(_ferry_port_holder "$port" ferry-local-ondemand-marker) || rc=$?
+  if (( rc == 1 )); then
+    echo "Error: the local lane is not running on :$port. Start it with: ferry up --with-local"
+    exit 1
+  elif (( rc == 2 )); then
+    echo "Error: :$port is held by something other than ferry's local supervisor ($holder); nothing touched."
+    exit 1
+  fi
+  echo ">>> Waiting (at most ${bound}s) until the local lane has nothing in flight..."
+  while :; do
+    st=$(curl -fsS -m 5 "http://127.0.0.1:$port/ferry/local" 2>/dev/null) || st=""
+    [[ "$st" == *'"inflight": 0'* ]] && break
+    if (( waited >= bound )); then
+      echo "Error: the local lane stayed busy for ${bound}s; nothing touched. Try again later."
+      exit 1
+    fi
+    sleep 5
+    waited=$(( waited + 5 ))
+  done
+  pid=$(lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1)
+  echo ">>> Stopping the local supervisor (pid $pid); its server stops with it."
+  kill -TERM "$pid" 2>/dev/null || true
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && (( waited < 30 )); do
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "Error: the local supervisor (pid $pid) did not stop within 30s."
+    exit 1
+  fi
+  _ferry_launch_local_ondemand "local-orch" "$port" "$LOCAL_ORCH_BACKEND_PORT" \
+    "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
+    "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
+    "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
+    "$LOCAL_DRAFT_BLOCK_ORCH" \
+    "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
+  _ferry_wait_http "http://127.0.0.1:$port/ferry/local" "local-orch (on demand)" 30 || true
+  echo ">>> Local lane reloaded; the model loads on the next request. Front door untouched."
 }
 
 # _ferry_port_holder <port> <marker>

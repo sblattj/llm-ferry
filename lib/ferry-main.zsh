@@ -22,7 +22,7 @@ _FERRY_PASSTHROUGH_CMDS=(dash)
 
 # Commands that take NO arguments. Anything after them is an error (exit 2)
 # rather than being silently ignored while the command runs.
-_FERRY_NOARG_CMDS=(reload status share log)
+_FERRY_NOARG_CMDS=(reload reload-local status share log)
 
 if [[ $# -lt 1 ]]; then
   usage
@@ -64,6 +64,7 @@ case "$COMMAND" in
   up)            cmd_up "$@" ;;
   down)          cmd_down "$@" ;;
   reload)        cmd_reload ;;
+  reload-local)  cmd_reload_local ;;
   status)        cmd_status "$@" ;;
   advertise)     cmd_advertise "$@" ;;
   tmux-key)      cmd_tmux_key "$@" ;;

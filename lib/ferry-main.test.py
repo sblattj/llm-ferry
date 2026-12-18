@@ -35,7 +35,7 @@ USAGE_OWNERS = [os.path.join(HERE, m) for m in
 # Commands whose -h/--help is forwarded to a child script (see
 # _FERRY_PASSTHROUGH_CMDS in lib/ferry-main.zsh).
 PASSTHROUGH = {"dash"}
-NOARG = {"reload", "status", "share", "log"}
+NOARG = {"reload", "reload-local", "status", "share", "log"}
 
 
 def dispatch_table():

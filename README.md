@@ -470,6 +470,17 @@ ferry opencode --key <master-key>     # or: ferry claude --key <master-key>
 
 **KV-cache memory governor:** local launches ship with `--kv-bits 4`, `--max-kv-size 131072`, `--max-num-seqs 4`, and `APC_NUM_BLOCKS=512`. Measured on a 128GB M5 Max during a 121k-token agentic session: peak GPU footprint dropped **97 GB → 56 GB**, idle retained memory fell **57 GB → 35 GB**, and decode ran **~60% faster**. Monitor live usage with `footprint <pid>` (`ps` RSS does not show Metal wired memory) — `ferry status` prints it per lane. Disable any knob by setting it to `""` in `lib/ferry-core.zsh`, or govern one lane only with the per-lane overrides (`LOCAL_ORCH_MAX_KV`, `LOCAL_SUB_MAX_SEQS`, …).
 
+**Snapshot cache:** Inkling saves snapshots of whole chats, not prefix blocks, so `APC_NUM_BLOCKS` does not apply to it. mlx-vlm keeps 2 snapshots and saves up to 2 per request, so when two chats take turns each one pushes the other out and the next turn reads its whole chat again. Three settings, empty by default (mlx-vlm's own values), set them in `~/.config/ferry/secrets.env`:
+
+| Setting | Server env | Meaning |
+|---|---|---|
+| `LOCAL_ORCH_CHECKPOINT_ENTRIES` | `APC_CHECKPOINT_ENTRIES` | snapshot slots (mlx-vlm: 2) |
+| `LOCAL_ORCH_CHECKPOINT_INTERVAL` | `APC_CHECKPOINT_INTERVAL_TOKENS` | `0` turns the in-between snapshot off, so each request saves one |
+| `LOCAL_ORCH_APC_MEMORY_GB` | `APC_MEMORY_MAX_GB` | snapshot memory limit (mlx-vlm: 8 GB) |
+| `LOCAL_ORCH_PEER_WINDOW` | `FERRY_LOCAL_WINDOW` | the window `GET /v1/ferry/info` reports to LAN peers (default `LOCAL_ORCH_MAX_KV`) |
+
+Measured on a 128GB M5 Max with two chats (40k and 25k tokens) taking 13 turns: the defaults read the whole chat again on 7 of 11 returns (about 300 s in all); `LOCAL_ORCH_MAX_KV=131072` with 8 slots, interval 0 and a 16 GB limit read none again (104 s), with about 7 GB more peak memory. With the interval at 0, 8 slots hold the last 8 turns across all chats, not 8 chats. The server summarizes a chat by itself at 3/4 of `LOCAL_ORCH_MAX_KV`, so the bigger window also moves that 1 to 2 minute stall from 49,152 to 98,304 tokens; `LOCAL_ORCH_PEER_WINDOW=65536` keeps LAN peers on their old chat limit. After a change, `ferry reload-local` restarts only the local server (it waits until nothing is in flight); the front door and the cloud lanes stay up.
+
 Measured known issues (the `local-orch` deep-prefill streaming crash (self-recovering), the draft + quantized-KV crash (still true for the DSpark draft, so the Inkling lane runs with KV quantization off) and the config that avoids it, and empty `/compact` summaries on huge sessions) live in [Deep dives](docs/deep-dives.md#local-model-known-issues).
 
 ## Platform support

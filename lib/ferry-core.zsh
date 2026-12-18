@@ -341,6 +341,27 @@ LOCAL_ORCH_KV_BITS="${LOCAL_ORCH_KV_BITS-}"
 LOCAL_ORCH_MAX_KV="${LOCAL_ORCH_MAX_KV:-65536}"
 LOCAL_ORCH_MAX_SEQS="${LOCAL_ORCH_MAX_SEQS:-$LOCAL_MAX_SEQS}"
 LOCAL_ORCH_APC_BLOCKS="${LOCAL_ORCH_APC_BLOCKS:-$LOCAL_APC_BLOCKS}"
+
+# Snapshot cache of the local server. Inkling saves whole-chat snapshots, not
+# prefix blocks (mlx-vlm's checkpoint strategy), so APC_NUM_BLOCKS above never
+# fills for it. mlx-vlm keeps 2 snapshot slots and saves up to 2 snapshots per
+# request (one in between), so one cold read of a chat fills both and the next
+# chat pushes it out: two chats taking turns reread each other in full.
+# Measured on a 128GB M5 Max, two chats (40k and 25k) taking 13 turns:
+#   defaults (2 slots)                      7 of 11 returns reread, 300-316 s
+#   8 slots, in-between off, 16 GB limit    0 of 11 reread, 104 s, +7 GB peak
+# With in-between snapshots off each request saves one, so 8 slots hold the
+# last 8 turns across all chats. Empty (the default) leaves mlx-vlm's own
+# value; 0 is a real value for the interval (off), so it is passed through.
+LOCAL_ORCH_CHECKPOINT_ENTRIES="${LOCAL_ORCH_CHECKPOINT_ENTRIES-}"   # APC_CHECKPOINT_ENTRIES: snapshot slots
+LOCAL_ORCH_CHECKPOINT_INTERVAL="${LOCAL_ORCH_CHECKPOINT_INTERVAL-}" # APC_CHECKPOINT_INTERVAL_TOKENS: 0 = no in-between snapshot
+LOCAL_ORCH_APC_MEMORY_GB="${LOCAL_ORCH_APC_MEMORY_GB-}"             # APC_MEMORY_MAX_GB: snapshot memory limit
+
+# The window GET /v1/ferry/info reports to LAN peers, which size their own chat
+# limit from it. Empty means LOCAL_ORCH_MAX_KV. Set it to keep peers on a
+# smaller chat limit than the server's window (the server summarizes a chat
+# by itself at 3/4 of its window, so a bigger window moves that stall later).
+LOCAL_ORCH_PEER_WINDOW="${LOCAL_ORCH_PEER_WINDOW-}"
 MDNS_NAME="$(detect_mdns_name)"
 
 # Default cloud model for `ferry serve --cloud`.

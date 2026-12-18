@@ -94,7 +94,8 @@ class TestBuiltFerry(unittest.TestCase):
         self.assertTrue(calls)
         for c in calls:
             self.assertIn('"$LOCAL_DRAFT_ORCH"', c)
-            self.assertTrue(c.rstrip().endswith('"$LOCAL_DRAFT_BLOCK_ORCH"'), c)
+            # the block is the 12th argument; the snapshot settings follow it
+            self.assertIn('"$LOCAL_DRAFT_BLOCK_ORCH"', c)
 
     def test_no_separate_local_sub_server(self):
         self.assertNotIn('_ferry_launch_local_ondemand "local-sub"', self.src)

@@ -387,7 +387,7 @@ LOCAL_ORCH_NAME="${LOCAL_ORCH_NAME:-inkling}"
 LOCAL_EXTRA_MODELS="${LOCAL_EXTRA_MODELS-}"
 # Peak GB estimate of the built-in server, for the memory guard.
 LOCAL_ORCH_GB="${LOCAL_ORCH_GB:-36}"
-# The budget every loaded local model shares. Empty = 60% of this machine's RAM
+# The most RAM one local model may need (only one is loaded at a time). Empty = 60% of this machine's RAM
 # (sysctl hw.memsize), rounded down; see _ferry_local_ram_budget.
 LOCAL_RAM_BUDGET_GB="${LOCAL_RAM_BUDGET_GB-}"
 # Where the supervisors keep their memory guard entries (only with extras).

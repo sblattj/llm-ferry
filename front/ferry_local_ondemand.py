@@ -190,7 +190,7 @@ def peer_request(port, method, path, timeout):
 
 
 class RamGuard:
-    """One supervisor's view of the shared memory budget (see the module doc).
+    """One supervisor's view of the memory guard: one model at a time, within the budget (see the module doc).
 
     Each supervisor owns DIR/<name>.json while its backend is starting or
     loaded. The lock is held while deciding and while asking peers to unload,
@@ -782,9 +782,9 @@ def main(argv=None):
     ap.add_argument("--marker", default=MARKER, help="argv sentinel for ferry down")
     ap.add_argument("--name", default=None, help="this model's name in the memory guard")
     ap.add_argument("--ram-guard-dir", default=None,
-                    help="share a memory budget with the other supervisors using this dir")
+                    help="share the one-model-at-a-time guard with the other supervisors using this dir")
     ap.add_argument("--ram-gb", type=float, default=None, help="this model's peak GB estimate")
-    ap.add_argument("--ram-budget-gb", type=float, default=None, help="the shared budget in GB")
+    ap.add_argument("--ram-budget-gb", type=float, default=None, help="the most GB one model may need")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="-- backend command line")
     a = ap.parse_args(argv)
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd

@@ -205,6 +205,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.61.0: several local models side by side, under one memory guard](docs/releases/v1.61.0.md)**: `LOCAL_EXTRA_MODELS` adds local models next to Inkling, each on its own `local-<name>` lane, and a shared memory guard unloads idle ones (or answers 503) so two never load past the RAM budget; `ferry local-models` lists and wires them.
 - **[v1.60.0: snapshot cache settings for the local model](docs/releases/v1.60.0.md)**: `LOCAL_ORCH_CHECKPOINT_ENTRIES`, `LOCAL_ORCH_CHECKPOINT_INTERVAL` and `LOCAL_ORCH_APC_MEMORY_GB` size the local model's snapshot cache, `LOCAL_ORCH_PEER_WINDOW` keeps LAN peers' window apart from the server's, and `ferry reload-local` restarts only the local model. Two chats taking turns went from 7 of 11 full rereads to none.
 - **[v1.59.1: servers listen at once, and the tests run on every push](docs/releases/v1.59.1.md)**: ferry's HTTP servers stop waiting on a reverse DNS lookup that took 70 s on some Macs before they listened, the test suite runs green from a fresh checkout, and GitHub Actions runs it on every push and pull request (#20).
 - **[v1.59.0: serve-proxy listens where you tell it](docs/releases/v1.59.0.md)**: `ferry serve-proxy --bind ADDR` picks the proxy's listen address, so it can serve loopback or one network only; the default stays every network (#19).
@@ -322,12 +323,12 @@ Example, a second model that needs a newer mlx-vlm in its own venv, in `~/.confi
 
 ```bash
 LOCAL_EXTRA_MODELS="qwen"
-LOCAL_QWEN_MODEL="mlx-community/Qwen3.8-14B-4bit"
+LOCAL_QWEN_MODEL="lmstudio-community/Qwen4-35B-A3B-MLX-4bit"
 LOCAL_QWEN_PORT=8102
 LOCAL_QWEN_BACKEND_PORT=8103
-LOCAL_QWEN_GB=14
+LOCAL_QWEN_GB=45
 LOCAL_QWEN_BIN="$HOME/.venvs/mlx-vlm-next/bin"   # holds its own mlx_vlm.server
-LOCAL_QWEN_MAX_KV=32768
+LOCAL_QWEN_MAX_KV=131072
 ```
 
 Then `ferry local-models --yaml`, paste the stanzas, and `ferry down && ferry up --with-local`.

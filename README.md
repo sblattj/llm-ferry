@@ -205,6 +205,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.62.1: ferry rebuilt from its sources](docs/releases/v1.62.1.md)**: the generated `ferry` in v1.62.0 missed one comment change; rebuilt, no behavior change.
 - **[v1.62.0: one local model loaded at a time, and hyphenated lane names](docs/releases/v1.62.0.md)**: the memory guard keeps at most one local model loaded whatever the budget (another request unloads the idle one, or gets a 503 while it is busy), and `LOCAL_ORCH_NAME` may hold hyphens, so the built-in model can answer as `local-inkling-mini`.
 - **[v1.61.0: several local models side by side, under one memory guard](docs/releases/v1.61.0.md)**: `LOCAL_EXTRA_MODELS` adds local models next to Inkling, each on its own `local-<name>` lane, and a shared memory guard unloads idle ones (or answers 503) so two never load past the RAM budget; `ferry local-models` lists and wires them.
 - **[v1.60.0: snapshot cache settings for the local model](docs/releases/v1.60.0.md)**: `LOCAL_ORCH_CHECKPOINT_ENTRIES`, `LOCAL_ORCH_CHECKPOINT_INTERVAL` and `LOCAL_ORCH_APC_MEMORY_GB` size the local model's snapshot cache, `LOCAL_ORCH_PEER_WINDOW` keeps LAN peers' window apart from the server's, and `ferry reload-local` restarts only the local model. Two chats taking turns went from 7 of 11 full rereads to none.

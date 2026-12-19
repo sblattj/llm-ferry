@@ -364,7 +364,8 @@ _ferry_stop_litellm() {
 # it from the server's command line rather than sending an empty value.
 # A non-empty bin_dir runs "$bin_dir/mlx_vlm.server" (a model that needs
 # another mlx-vlm); a non-empty guard_dir adds the memory guard flags (--name,
-# --ram-gb, --ram-budget-gb) so several local models share one budget.
+# --ram-gb, --ram-budget-gb) so the local models share one guard that keeps
+# one of them loaded at a time.
 _ferry_launch_local_ondemand() {
   local label="$1" port="$2" backend_port="$3" log="$4" backend_log="$5"
   local model="$6" draft="$7" kv_bits="$8" max_kv="$9" max_seqs="${10}" apc_blocks="${11}" draft_block="${12:-}"

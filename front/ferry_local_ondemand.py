@@ -30,13 +30,15 @@ the supervisor also reaps a stale `mlx_vlm.server` left on its backend port by
 an earlier run, and refuses (without killing) a foreign process holding it.
 
 Several local models (LOCAL_EXTRA_MODELS) each run their own supervisor. With
---ram-guard-dir they share a memory guard: before a start, a supervisor takes
+--ram-guard-dir they share a memory guard that keeps AT MOST ONE local model
+resident, whatever the budget: before a start, a supervisor takes
 DIR/guard.lock, reads the other supervisors' entries (DIR/<name>.json: name,
-supervisor_pid, port, gb, since), and when the loaded total plus its own
---ram-gb would pass --ram-budget-gb it asks idle peers, oldest first, to unload
-(POST /ferry/local/unload, a route that exists only with the guard on). If
-nothing idle is left to unload, the request fails with a 503 that names the
-loaded models. Without --ram-guard-dir nothing here reads or writes a file.
+supervisor_pid, port, gb, since) and asks every idle peer, oldest first, to
+unload (POST /ferry/local/unload, a route that exists only with the guard on).
+If a peer is still loaded afterwards (busy, or its unload failed), the request
+fails with a 503 that names it ("memory guard: one local model at a time; ...").
+A model whose own --ram-gb passes --ram-budget-gb fails the same way. Without
+--ram-guard-dir nothing here reads or writes a file.
 
 Standard library only: `ferry up --local-orch` runs without litellm, and the
 tests run under plain python3.
@@ -256,29 +258,33 @@ class RamGuard:
         os.replace(tmp, self.entry)
 
     def reserve(self):
-        """Make room for this model, then claim it; raise StartError if it cannot fit."""
+        """Make room for this model, then claim it; raise StartError if it cannot.
+
+        At most one local model is resident at a time, whatever the budget:
+        every other loaded model must unload first, and a busy one (or one
+        that will not unload) fails this start. The budget is a second check.
+        """
         fd = self._lock()
         try:
             others = self.others()
-            if sum(e["gb"] for e in others) + self.gb > self.budget:
-                for e in list(others):
-                    code, st = peer_request(e["port"], "GET", "/ferry/local", GUARD_PROBE_TIMEOUT)
-                    if code != 200 or not isinstance(st, dict) or st.get("inflight") != 0:
-                        continue
-                    code, res = peer_request(e["port"], "POST", "/ferry/local/unload",
-                                             GUARD_UNLOAD_TIMEOUT)
-                    if code == 200 and isinstance(res, dict) and res.get("unloaded"):
-                        log("memory guard: unloaded idle %s (%s GB) to make room"
-                            % (e.get("name"), fmt_gb(e["gb"])))
-                    others = self.others()
-                    if sum(x["gb"] for x in others) + self.gb <= self.budget:
-                        break
-            loaded = sum(e["gb"] for e in others)
-            if loaded + self.gb > self.budget:
-                raise StartError(
-                    "memory guard: %s GB loaded (%s) + %s GB > budget %s GB; nothing idle to unload"
-                    % (fmt_gb(loaded), ", ".join(str(e.get("name")) for e in others),
-                       fmt_gb(self.gb), fmt_gb(self.budget)))
+            for e in list(others):
+                code, st = peer_request(e["port"], "GET", "/ferry/local", GUARD_PROBE_TIMEOUT)
+                if code != 200 or not isinstance(st, dict) or st.get("inflight") != 0:
+                    continue
+                code, res = peer_request(e["port"], "POST", "/ferry/local/unload",
+                                         GUARD_UNLOAD_TIMEOUT)
+                if code == 200 and isinstance(res, dict) and res.get("unloaded"):
+                    log("memory guard: unloaded idle %s (%s GB); one local model at a time"
+                        % (e.get("name"), fmt_gb(e["gb"])))
+            if others:
+                others = self.others()
+            if others:
+                names = [str(e.get("name")) for e in others]
+                raise StartError("memory guard: one local model at a time; %s %s busy"
+                                 % (", ".join(names), "is" if len(names) == 1 else "are"))
+            if self.gb > self.budget:
+                raise StartError("memory guard: %s needs %s GB, more than the budget %s GB"
+                                 % (self.name, fmt_gb(self.gb), fmt_gb(self.budget)))
             self._write_entry()
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)

@@ -370,9 +370,11 @@ LOCAL_ORCH_PEER_WINDOW="${LOCAL_ORCH_PEER_WINDOW-}"
 
 # ---- Several local models side by side ----
 # The built-in model has a name too: it answers as lane `local-<name>` as well
-# as local-orch/local-sub (a route-config alias of the same server).
+# as local-orch/local-sub (a route-config alias of the same server). Lower-case
+# letters and digits, words joined by single hyphens (inkling-mini).
 LOCAL_ORCH_NAME="${LOCAL_ORCH_NAME:-inkling}"
-# Extra models, space-separated names ([a-z0-9]+). Each one gets its own
+# Extra models, space-separated names ([a-z0-9]+, no hyphens: each maps to the
+# LOCAL_<K>_* variable names). Each one gets its own
 # on-demand supervisor and lane `local-<name>`. Per name N, with K = N in
 # upper case:
 #   LOCAL_<K>_MODEL         HF id (required)
@@ -436,8 +438,8 @@ _ferry_local_models_check() {
     errs+=("LOCAL_RAM_BUDGET_GB must be a number of GB, not '$budget'")
     budget=""
   fi
-  if [[ ! "$LOCAL_ORCH_NAME" =~ ^[a-z0-9]+$ ]]; then
-    errs+=("LOCAL_ORCH_NAME '$LOCAL_ORCH_NAME' must be lower-case letters and digits only")
+  if [[ ! "$LOCAL_ORCH_NAME" =~ '^[a-z0-9]+(-[a-z0-9]+)*$' ]]; then
+    errs+=("LOCAL_ORCH_NAME '$LOCAL_ORCH_NAME' must be lower-case letters and digits, words joined by single hyphens")
   fi
   if [[ "$LOCAL_ORCH_GB" != <->(|.<->) ]]; then
     errs+=("LOCAL_ORCH_GB must be a number of GB, not '$LOCAL_ORCH_GB'")
@@ -695,7 +697,8 @@ Commands:
                        With LOCAL_EXTRA_MODELS set it restarts their supervisors too.
   local-models       [Host] List the local models (local-orch and LOCAL_EXTRA_MODELS):
                        lane, model, port, GB estimate, loaded or not, and the shared
-                       memory budget. Probes only; never loads a model.
+                       memory budget. One local model is loaded at a time.
+                       Probes only; never loads a model.
                        [--yaml] prints the route-config stanzas for the extra lanes
                        and the local-<LOCAL_ORCH_NAME> alias (edits nothing).
   status             [Dual] Show server listeners, active models, and client test commands
@@ -1443,7 +1446,8 @@ _ferry_stop_litellm() {
 # it from the server's command line rather than sending an empty value.
 # A non-empty bin_dir runs "$bin_dir/mlx_vlm.server" (a model that needs
 # another mlx-vlm); a non-empty guard_dir adds the memory guard flags (--name,
-# --ram-gb, --ram-budget-gb) so several local models share one budget.
+# --ram-gb, --ram-budget-gb) so the local models share one guard that keeps
+# one of them loaded at a time.
 _ferry_launch_local_ondemand() {
   local label="$1" port="$2" backend_port="$3" log="$4" backend_log="$5"
   local model="$6" draft="$7" kv_bits="$8" max_kv="$9" max_seqs="${10}" apc_blocks="${11}" draft_block="${12:-}"
@@ -14697,9 +14701,11 @@ cmd_migrate() {
 # lists the extra models. Each extra model runs its own on-demand supervisor
 # (front/ferry_local_ondemand.py) on LOCAL_<K>_PORT, and once any extra model
 # is configured local-orch and every extra model share one memory guard in
-# $LOCAL_GUARD_DIR: a model that would pass $LOCAL_RAM_BUDGET_GB unloads idle
-# peers first, or fails its request with a clear 503. With LOCAL_EXTRA_MODELS
-# empty nothing here runs and the stack launches exactly as before.
+# $LOCAL_GUARD_DIR that keeps at most one local model loaded at a time: a
+# model about to load unloads the idle one first, or fails its request with a
+# clear 503 while the other is busy (and a model bigger than
+# $LOCAL_RAM_BUDGET_GB on its own never loads). With LOCAL_EXTRA_MODELS empty
+# nothing here runs and the stack launches exactly as before.
 
 # _ferry_local_extra_names: print the configured extra names that are valid,
 # one per line (the validator reports the rest).
@@ -14725,6 +14731,8 @@ _ferry_local_extra_ports() {
 }
 
 # _ferry_local_banner_lines: the stack banner's lines for the alias and the extras.
+# The lane column is 12 wide like the static lines above it; a longer lane
+# (local-inkling-mini) runs past it, still one space before GPU.
 _ferry_local_banner_lines() {
   local n
   printf '   %-12s GPU     %s\n' "local-$LOCAL_ORCH_NAME" "same server as local-orch"
@@ -14911,7 +14919,12 @@ cmd_local_models() {
     return 0
   fi
 
-  local fmt='%-16s %-46s %-6s %-5s %s\n'
+  # The lane column is at least 16 wide and grows for a long LOCAL_ORCH_NAME.
+  local w=16 fmt
+  for n in "$LOCAL_ORCH_NAME" $(_ferry_local_extra_names); do
+    (( ${#n} + 6 > w )) && w=$(( ${#n} + 6 ))
+  done
+  fmt="%-${w}s %-46s %-6s %-5s %s\n"
   printf "$fmt" LANE MODEL PORT GB STATE
   printf "$fmt" local-orch "$LOCAL_MODEL_ORCH" "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_GB" "$(_ferry_local_probe "$LOCAL_ORCH_PORT")"
   printf "$fmt" local-sub "(same server as local-orch)" "" "" ""
@@ -14930,6 +14943,7 @@ cmd_local_models() {
   fi
   if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
     echo "Memory guard: on, shared through $LOCAL_GUARD_DIR"
+    echo "One local model is loaded at a time: a request to another unloads the idle one first."
   else
     echo "Memory guard: off (no LOCAL_EXTRA_MODELS)"
   fi

@@ -10,8 +10,9 @@ registry defaults and the validator's errors; the default launch is identical
 to v1.60.0's (argv, APC env and printed text, against the base commit's ferry
 and a hard-coded capture); extra models launch with their own bin, ports, APC
 env and guard flags, with no APC leak between launches; reload-local restarts
-the extras; `ferry down` and the relay cover the extra ports; and `ferry
-local-models` (table and --yaml).
+the extras; `ferry down` and the relay cover the extra ports; `ferry
+local-models` (table and --yaml); and a hyphenated LOCAL_ORCH_NAME
+(inkling-mini) in the validator, guard flags, banner, table and --yaml.
 """
 import os
 import re
@@ -144,6 +145,19 @@ class TestValidator(unittest.TestCase):
         self.assertFails("lane local-inkling is already the built-in model", LOCAL_EXTRA_MODELS="qwen inkling")
         self.assertFails("lane local-orch is already the built-in model", LOCAL_EXTRA_MODELS="orch")
         self.assertFails("LOCAL_ORCH_NAME 'Ink' must be", LOCAL_ORCH_NAME="Ink")
+
+    def test_a_hyphenated_orch_name_is_valid(self):
+        for name in ("inkling-mini", "ink2-mini-4bit", "inkling"):
+            with self.subTest(name=name):
+                self.assertEqual(self.check(LOCAL_ORCH_NAME=name), (0, ""))
+        # extra names keep [a-z0-9]+: they become LOCAL_<K>_* variable names
+        self.assertFails("'qwen-mini' is not a valid name", LOCAL_EXTRA_MODELS="qwen-mini")
+
+    def test_bad_orch_names(self):
+        for name in ("Inkling", "inkling-", "-x", "inkling_mini", "inkling--mini", "inkling mini", ""):
+            with self.subTest(name=name):
+                self.assertFails("LOCAL_ORCH_NAME '%s' must be lower-case letters and digits, "
+                                 "words joined by single hyphens" % name, LOCAL_ORCH_NAME=name)
 
     def test_missing_required_settings(self):
         for v in ("MODEL", "PORT", "BACKEND_PORT", "GB"):
@@ -327,6 +341,23 @@ class TestExtrasLaunch(LaunchHarness):
             with self.subTest(teardown=teardown):
                 self.assertLess(check, up.index(teardown))
 
+    def test_a_hyphenated_orch_name_is_its_guard_name(self):
+        caps, out, d = self.run_fn(self.src, "_ferry_local_start_all",
+                                   self.CONFIG + ("LOCAL_ORCH_NAME=inkling-mini",),
+                                   funcs=("_ferry_launch_local_ondemand",) + HELPERS,
+                                   ports=(18192, 18202, 18302))
+        self.assertIn("--marker ferry-local-ondemand-marker --name inkling-mini --ram-guard-dir %s/guard "
+                      "--ram-gb 36 --ram-budget-gb 40 -- mlx_vlm.server" % d, caps[18192][1])
+        self.assertIn("--name qwen --ram-guard-dir", caps[18202][1])
+
+    def test_the_banner_with_a_hyphenated_orch_name(self):
+        r = zsh("\n".join(["set -eu", PORTS, "D=/x"] + list(self.CONFIG) + ["LOCAL_ORCH_NAME=inkling-mini"]
+                          + [fn(self.src, n) for n in HELPERS] + ["_ferry_local_banner_lines"]))
+        self.assertEqual(r.stdout.splitlines(), [
+            "   local-inkling-mini GPU     same server as local-orch",
+            "   local-qwen   GPU     org/Qwen, loaded on demand",
+            "   local-gemma  GPU     org/Gemma, loaded on demand"], r.stderr)
+
     def test_the_stack_banner_lists_each_extra(self):
         r = zsh("\n".join(["set -eu", PORTS, "D=/x"] + list(self.CONFIG)
                           + [fn(self.src, n) for n in HELPERS] + ["_ferry_local_banner_lines"]))
@@ -456,6 +487,32 @@ class TestLocalModelsCommand(unittest.TestCase):
         doc = yaml.safe_load("model_list:\n" + r.stdout)
         self.assertEqual([m["model_name"] for m in doc["model_list"]], ["local-inkling", "local-qwen"])
 
+    def test_yaml_with_a_hyphenated_orch_name(self):
+        r = subprocess.run(["zsh", os.path.join(ROOT, "ferry"), "local-models", "--yaml"],
+                           capture_output=True, text=True, timeout=120,
+                           env=dict(self.env(LOCAL_ORCH_NAME="inkling-mini"), PATH=os.environ["PATH"]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("# local-inkling-mini is another name for the local-orch server.", r.stdout)
+        self.assertIn("  - model_name: local-inkling-mini\n", r.stdout)
+        self.assertIn("      id: local-inkling-mini-mlx\n", r.stdout)
+        try:
+            import yaml
+        except ImportError:
+            return
+        doc = yaml.safe_load("model_list:\n" + r.stdout)
+        self.assertEqual([(m["model_name"], m["model_info"]["id"]) for m in doc["model_list"]],
+                         [("local-inkling-mini", "local-inkling-mini-mlx"), ("local-qwen", "local-qwen-mlx")])
+
+    def test_yaml_refuses_a_bad_orch_name(self):
+        for name in ("Inkling", "inkling-", "-x", "inkling_mini"):
+            with self.subTest(name=name):
+                r = subprocess.run(["zsh", os.path.join(ROOT, "ferry"), "local-models", "--yaml"],
+                                   capture_output=True, text=True, timeout=120,
+                                   env=dict(self.env(LOCAL_ORCH_NAME=name), PATH=os.environ["PATH"]))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("LOCAL_ORCH_NAME '%s' must be" % name, r.stderr)
+                self.assertNotIn("model_name", r.stdout)
+
     def test_yaml_refuses_a_bad_config(self):
         r = subprocess.run(["zsh", os.path.join(ROOT, "ferry"), "local-models", "--yaml"],
                            capture_output=True, text=True, timeout=120,
@@ -489,6 +546,27 @@ class TestLocalModelsCommand(unittest.TestCase):
         self.assertEqual(len(probes), 2, probes)
         for p in probes:
             self.assertRegex(p, r"^-fsS -m 2 http://127\.0\.0\.1:18(192|202)/ferry/local$")
+
+    def test_table_widens_its_lane_column_for_a_long_orch_name(self):
+        def table(name):
+            script = "\n".join([
+                "set -eu", "CLIENT_MODE=0", PORTS, "LOCAL_ORCH_PORT=18192",
+                "LOCAL_ORCH_NAME=%s; LOCAL_ORCH_GB=36; LOCAL_MODEL_ORCH=org/Inkling; LOCAL_GUARD_DIR=/g" % name,
+                "LOCAL_EXTRA_MODELS=qwen; LOCAL_QWEN_MODEL=org/Qwen; LOCAL_QWEN_PORT=18202",
+                "LOCAL_QWEN_BACKEND_PORT=18203; LOCAL_QWEN_GB=20; LOCAL_RAM_BUDGET_GB=60",
+                "curl() { return 7 }",
+            ] + [fn(self.src, n) for n in HELPERS] + ["cmd_local_models"])
+            r = zsh(script)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [l for l in r.stdout.splitlines() if l.startswith(("LANE", "local-"))]
+        short = table("inkling")
+        self.assertTrue(short[0].startswith("LANE             MODEL"), short[0])  # 16 wide, as before
+        long_ = table("inkling-mini")
+        self.assertEqual([l.split()[0] for l in long_],
+                         ["LANE", "local-orch", "local-sub", "local-inkling-mini", "local-qwen"])
+        # every row's MODEL column starts at the same place, one past the longest lane
+        self.assertEqual({l.index(l.split()[1]) for l in long_}, {len("local-inkling-mini") + 1})
+        self.assertIn("local-inkling-mini (same server as local-orch)", "\n".join(long_))
 
     def test_dispatch_and_usage(self):
         self.assertRegex(read("lib/ferry-main.zsh"), r'(?m)^  local-models\)\s+cmd_local_models "\$@" ;;')

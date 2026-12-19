@@ -365,9 +365,11 @@ LOCAL_ORCH_PEER_WINDOW="${LOCAL_ORCH_PEER_WINDOW-}"
 
 # ---- Several local models side by side ----
 # The built-in model has a name too: it answers as lane `local-<name>` as well
-# as local-orch/local-sub (a route-config alias of the same server).
+# as local-orch/local-sub (a route-config alias of the same server). Lower-case
+# letters and digits, words joined by single hyphens (inkling-mini).
 LOCAL_ORCH_NAME="${LOCAL_ORCH_NAME:-inkling}"
-# Extra models, space-separated names ([a-z0-9]+). Each one gets its own
+# Extra models, space-separated names ([a-z0-9]+, no hyphens: each maps to the
+# LOCAL_<K>_* variable names). Each one gets its own
 # on-demand supervisor and lane `local-<name>`. Per name N, with K = N in
 # upper case:
 #   LOCAL_<K>_MODEL         HF id (required)
@@ -431,8 +433,8 @@ _ferry_local_models_check() {
     errs+=("LOCAL_RAM_BUDGET_GB must be a number of GB, not '$budget'")
     budget=""
   fi
-  if [[ ! "$LOCAL_ORCH_NAME" =~ ^[a-z0-9]+$ ]]; then
-    errs+=("LOCAL_ORCH_NAME '$LOCAL_ORCH_NAME' must be lower-case letters and digits only")
+  if [[ ! "$LOCAL_ORCH_NAME" =~ '^[a-z0-9]+(-[a-z0-9]+)*$' ]]; then
+    errs+=("LOCAL_ORCH_NAME '$LOCAL_ORCH_NAME' must be lower-case letters and digits, words joined by single hyphens")
   fi
   if [[ "$LOCAL_ORCH_GB" != <->(|.<->) ]]; then
     errs+=("LOCAL_ORCH_GB must be a number of GB, not '$LOCAL_ORCH_GB'")

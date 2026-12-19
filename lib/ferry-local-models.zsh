@@ -6,9 +6,11 @@
 # lists the extra models. Each extra model runs its own on-demand supervisor
 # (front/ferry_local_ondemand.py) on LOCAL_<K>_PORT, and once any extra model
 # is configured local-orch and every extra model share one memory guard in
-# $LOCAL_GUARD_DIR: a model that would pass $LOCAL_RAM_BUDGET_GB unloads idle
-# peers first, or fails its request with a clear 503. With LOCAL_EXTRA_MODELS
-# empty nothing here runs and the stack launches exactly as before.
+# $LOCAL_GUARD_DIR that keeps at most one local model loaded at a time: a
+# model about to load unloads the idle one first, or fails its request with a
+# clear 503 while the other is busy (and a model bigger than
+# $LOCAL_RAM_BUDGET_GB on its own never loads). With LOCAL_EXTRA_MODELS empty
+# nothing here runs and the stack launches exactly as before.
 
 # _ferry_local_extra_names: print the configured extra names that are valid,
 # one per line (the validator reports the rest).
@@ -34,6 +36,8 @@ _ferry_local_extra_ports() {
 }
 
 # _ferry_local_banner_lines: the stack banner's lines for the alias and the extras.
+# The lane column is 12 wide like the static lines above it; a longer lane
+# (local-inkling-mini) runs past it, still one space before GPU.
 _ferry_local_banner_lines() {
   local n
   printf '   %-12s GPU     %s\n' "local-$LOCAL_ORCH_NAME" "same server as local-orch"
@@ -220,7 +224,12 @@ cmd_local_models() {
     return 0
   fi
 
-  local fmt='%-16s %-46s %-6s %-5s %s\n'
+  # The lane column is at least 16 wide and grows for a long LOCAL_ORCH_NAME.
+  local w=16 fmt
+  for n in "$LOCAL_ORCH_NAME" $(_ferry_local_extra_names); do
+    (( ${#n} + 6 > w )) && w=$(( ${#n} + 6 ))
+  done
+  fmt="%-${w}s %-46s %-6s %-5s %s\n"
   printf "$fmt" LANE MODEL PORT GB STATE
   printf "$fmt" local-orch "$LOCAL_MODEL_ORCH" "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_GB" "$(_ferry_local_probe "$LOCAL_ORCH_PORT")"
   printf "$fmt" local-sub "(same server as local-orch)" "" "" ""
@@ -239,6 +248,7 @@ cmd_local_models() {
   fi
   if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
     echo "Memory guard: on, shared through $LOCAL_GUARD_DIR"
+    echo "One local model is loaded at a time: a request to another unloads the idle one first."
   else
     echo "Memory guard: off (no LOCAL_EXTRA_MODELS)"
   fi

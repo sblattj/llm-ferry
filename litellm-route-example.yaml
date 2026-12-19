@@ -463,7 +463,9 @@ model_list:
 
   # A second local model beside Inkling (LOCAL_EXTRA_MODELS="qwen" and the
   # LOCAL_QWEN_* settings; README "Several local models"). Its own on-demand
-  # supervisor listens on LOCAL_QWEN_PORT. `ferry local-models --yaml` prints
+  # supervisor listens on LOCAL_QWEN_PORT, and the memory guard keeps one local
+  # model loaded at a time (a request here unloads an idle Inkling first).
+  # `ferry local-models --yaml` prints
   # this stanza with your values, plus `local-inkling`, another name for the
   # local-orch server. Uncomment once the model is configured, then: ferry reload
   #

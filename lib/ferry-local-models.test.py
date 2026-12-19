@@ -6,16 +6,19 @@ Run:  python3 lib/ferry-local-models.test.py
 Two real supervisors run on free high ports, each with its own stub
 `mlx_vlm.server` (the FAKE from lib/ferry-ondemand.test.py) and its own starts
 file, and both point --ram-guard-dir at one tmp dir. The budget fits one model
-unless a test says otherwise. Idle stops are set far out (300 s) so only the
+unless a test says otherwise; the guard keeps at most one model resident even
+when the budget fits both. Idle stops are set far out (300 s) so only the
 guard can unload a model here; a reaper unload would make these pass with a
 broken guard.
 
 Covered: (a) a request to B unloads idle A and B serves; (b) A busy streaming
-means B gets a 503 that says "memory guard" and A is untouched; (c) a budget
-that fits both loads both; (d) a dead supervisor's stale entry is ignored and
+means B gets a 503 that says "one local model at a time" and A is untouched,
+with a budget that fits one and with one that fits both; (c) a budget that
+fits both still unloads idle A before B loads; (d) a dead supervisor's stale entry is ignored and
 removed; (e) without --ram-guard-dir no file is written, /ferry/local has no
 guard keys and POST /ferry/local/unload is proxied as in v1.60.0; (f)
-concurrent first requests to A and B never leave both loaded.
+concurrent first requests to A and B never leave both loaded, whatever the
+budget; (g) a model larger than the budget on its own still fails.
 """
 import glob
 import http.client
@@ -159,7 +162,13 @@ class TestGuard(GuardHarness):
         self.assertIn("unloaded idle a", b.log())
 
     def test_a_busy_model_is_never_unloaded(self):
-        a, b = self.sup("a"), self.sup("b")
+        self.check_busy_a_refuses_b(budget=30)
+
+    def test_a_busy_model_refuses_b_even_when_the_budget_fits_both(self):
+        self.check_busy_a_refuses_b(budget=100)
+
+    def check_busy_a_refuses_b(self, budget):
+        a, b = self.sup("a", budget=budget), self.sup("b", budget=budget)
         out = {}
         t = threading.Thread(target=lambda: out.update(r=a.chat(stream=True, chunks=12, gap=0.3)))
         t.start()
@@ -169,8 +178,8 @@ class TestGuard(GuardHarness):
         self.assertEqual(code, 503, body)
         msg = json.loads(body)["error"]["message"]
         self.assertIn("memory guard", msg)
-        self.assertIn("20 GB loaded (a) + 20 GB > budget 30 GB", msg)
-        self.assertEqual(b.pids(), [], "B started a backend over budget")
+        self.assertIn("memory guard: one local model at a time; a is busy", msg)
+        self.assertEqual(b.pids(), [], "B started a backend while A was loaded")
         self.assertTrue(alive(apid))
         self.assertEqual(a.status()["state"], "ready")
         self.assertIsNotNone(self.entry("a"))
@@ -193,14 +202,35 @@ class TestGuard(GuardHarness):
         self.assertEqual(a.pids(), [], "A started a backend without the guard")
         self.assertEqual(a.status()["state"], "stopped")
 
-    def test_a_budget_that_fits_both_loads_both(self):
+    def test_a_budget_that_fits_both_still_loads_only_one(self):
         a, b = self.sup("a", budget=50), self.sup("b", budget=50)
         self.assertEqual(a.chat()[0], 200)
-        self.assertEqual(b.chat()[0], 200)
-        self.assertEqual((len(a.live_pids()), len(b.live_pids())), (1, 1))
-        self.assertEqual((a.status()["state"], b.status()["state"]), ("ready", "ready"))
+        apid = a.pids()[0]
+        code, body = b.chat()
+        self.assertEqual(code, 200, body)
+        self.assertTrue(wait_for(lambda: not alive(apid), 5), "A's backend still alive")
+        self.assertEqual((len(a.live_pids()), len(b.live_pids())), (0, 1))
+        self.assertEqual((a.status()["state"], b.status()["state"]), ("stopped", "ready"))
         self.assertEqual(sorted(os.path.basename(p) for p in glob.glob(os.path.join(self.guard, "*.json"))),
-                         ["a.json", "b.json"])
+                         ["b.json"])
+        self.assertIn("unloaded idle a", b.log())
+
+    def test_a_model_larger_than_the_budget_fails_on_its_own(self):
+        a = self.sup("a", gb=40, budget=30)
+        code, body = a.chat()
+        self.assertEqual(code, 503, body)
+        self.assertIn("memory guard: a needs 40 GB, more than the budget 30 GB",
+                      json.loads(body)["error"]["message"])
+        self.assertEqual(a.pids(), [])
+        self.assertIsNone(self.entry("a"))
+
+    def test_a_hyphenated_name_gets_its_own_entry(self):
+        a, b = self.sup("inkling-mini", budget=100), self.sup("b", budget=100)
+        self.assertEqual(a.chat()[0], 200)
+        self.assertEqual(self.entry("inkling-mini")["name"], "inkling-mini")
+        self.assertEqual(b.chat()[0], 200)
+        self.assertIsNone(self.entry("inkling-mini"))
+        self.assertIn("unloaded idle inkling-mini", b.log())
 
     def test_a_dead_supervisors_entry_is_ignored_and_removed(self):
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -229,8 +259,14 @@ class TestGuard(GuardHarness):
         self.assertEqual(len(a.pids()), 1)
 
     def test_concurrent_first_requests_never_leave_both_loaded(self):
+        self.check_concurrent_first_requests(budget=30)
+
+    def test_concurrent_first_requests_never_leave_both_loaded_with_a_large_budget(self):
+        self.check_concurrent_first_requests(budget=100)
+
+    def check_concurrent_first_requests(self, budget):
         env = {"FAKE_LOAD_SECS": "1.0"}
-        a, b = self.sup("a", env=env), self.sup("b", env=env)
+        a, b = self.sup("a", budget=budget, env=env), self.sup("b", budget=budget, env=env)
         both = []
         stop = threading.Event()
 

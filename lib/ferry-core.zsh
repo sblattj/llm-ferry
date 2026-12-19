@@ -362,6 +362,138 @@ LOCAL_ORCH_APC_MEMORY_GB="${LOCAL_ORCH_APC_MEMORY_GB-}"             # APC_MEMORY
 # smaller chat limit than the server's window (the server summarizes a chat
 # by itself at 3/4 of its window, so a bigger window moves that stall later).
 LOCAL_ORCH_PEER_WINDOW="${LOCAL_ORCH_PEER_WINDOW-}"
+
+# ---- Several local models side by side ----
+# The built-in model has a name too: it answers as lane `local-<name>` as well
+# as local-orch/local-sub (a route-config alias of the same server).
+LOCAL_ORCH_NAME="${LOCAL_ORCH_NAME:-inkling}"
+# Extra models, space-separated names ([a-z0-9]+). Each one gets its own
+# on-demand supervisor and lane `local-<name>`. Per name N, with K = N in
+# upper case:
+#   LOCAL_<K>_MODEL         HF id (required)
+#   LOCAL_<K>_PORT          supervisor port, what the route config points at (required)
+#   LOCAL_<K>_BACKEND_PORT  internal mlx_vlm.server port (required)
+#   LOCAL_<K>_GB            peak memory estimate in GB (required)
+#   LOCAL_<K>_BIN           dir holding this model's mlx_vlm.server (another
+#                           mlx-vlm version); empty = the one on PATH
+#   LOCAL_<K>_DRAFT, _DRAFT_BLOCK, _KV_BITS, _MAX_KV (default $LOCAL_MAX_KV),
+#   _MAX_SEQS (default $LOCAL_MAX_SEQS), _APC_BLOCKS, _CHECKPOINT_ENTRIES,
+#   _CHECKPOINT_INTERVAL, _APC_MEMORY_GB: as for local-orch; empty drops the flag.
+# Suggested ports for the first extra model: 8102 (supervisor) and 8103
+# (backend). Empty (the default) leaves the stack exactly as it was.
+# The per-model values are read when used, so secrets.env can set them too.
+LOCAL_EXTRA_MODELS="${LOCAL_EXTRA_MODELS-}"
+# Peak GB estimate of the built-in server, for the memory guard.
+LOCAL_ORCH_GB="${LOCAL_ORCH_GB:-36}"
+# The budget every loaded local model shares. Empty = 60% of this machine's RAM
+# (sysctl hw.memsize), rounded down; see _ferry_local_ram_budget.
+LOCAL_RAM_BUDGET_GB="${LOCAL_RAM_BUDGET_GB-}"
+# Where the supervisors keep their memory guard entries (only with extras).
+LOCAL_GUARD_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/llm-ferry/local-guard"
+
+# _ferry_local_ram_budget: print the shared budget in GB.
+_ferry_local_ram_budget() {
+  if [[ -n "$LOCAL_RAM_BUDGET_GB" ]]; then
+    print -r -- "$LOCAL_RAM_BUDGET_GB"
+    return 0
+  fi
+  local bytes="" rc=0 kb=""
+  bytes=$(sysctl -n hw.memsize 2>/dev/null) || rc=$?
+  if [[ "$bytes" != <-> ]]; then
+    kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null) || kb=""
+    [[ "$kb" == <-> ]] && bytes=$(( kb * 1024 ))
+  fi
+  if [[ "$bytes" != <-> ]]; then
+    echo "Error: cannot read this machine's RAM size; set LOCAL_RAM_BUDGET_GB." >&2
+    return 1
+  fi
+  print -r -- $(( bytes * 6 / 10 / 1073741824 ))
+}
+
+# _ferry_local_var <name> <SUFFIX>: print LOCAL_<NAME>_<SUFFIX> (empty if unset).
+_ferry_local_var() {
+  local v="LOCAL_${(U)1}_$2"
+  print -r -- "${(P)v-}"
+}
+
+# _ferry_local_models_check: validate LOCAL_EXTRA_MODELS and every model's
+# settings. Prints each problem as an "Error:" line on stderr and returns 1 if
+# there is any; returns 0 (silently) for a valid or empty list.
+_ferry_local_models_check() {
+  local -a errs=() names=() used=()
+  local n k p v budget="" rc=0 bin
+  local -A owner=()
+  budget=$(_ferry_local_ram_budget) || rc=$?
+  if (( rc )); then
+    errs+=("cannot work out the memory budget; set LOCAL_RAM_BUDGET_GB")
+    budget=""
+  elif [[ "$budget" != <->(|.<->) ]]; then
+    errs+=("LOCAL_RAM_BUDGET_GB must be a number of GB, not '$budget'")
+    budget=""
+  fi
+  if [[ ! "$LOCAL_ORCH_NAME" =~ ^[a-z0-9]+$ ]]; then
+    errs+=("LOCAL_ORCH_NAME '$LOCAL_ORCH_NAME' must be lower-case letters and digits only")
+  fi
+  if [[ "$LOCAL_ORCH_GB" != <->(|.<->) ]]; then
+    errs+=("LOCAL_ORCH_GB must be a number of GB, not '$LOCAL_ORCH_GB'")
+  elif [[ -n "$budget" ]] && (( LOCAL_ORCH_GB > budget )); then
+    errs+=("local-$LOCAL_ORCH_NAME needs ${LOCAL_ORCH_GB} GB, more than the ${budget} GB budget")
+  fi
+  # Ports ferry already owns. 8091 is the dashboard; 8093 is local-orch's
+  # backend; 8100 is the retired local-schematron port, still reserved.
+  for p in "$PORT" 8091 "$SHARE_PORT" "$HF_PORT" "$PROXY_PORT" "$LOCAL_ORCH_PORT" 8093 8100 \
+           "$SCHEMATRON_PORT" "$RELAY_PORT" "${VNC_PORT:-8099}"; do
+    [[ -n "$p" ]] && owner[$p]="ferry itself"
+  done
+  for n in ${=LOCAL_EXTRA_MODELS}; do
+    if [[ ! "$n" =~ ^[a-z0-9]+$ ]]; then
+      errs+=("LOCAL_EXTRA_MODELS: '$n' is not a valid name (lower-case letters and digits only)")
+      continue
+    fi
+    if (( ${names[(Ie)$n]} )); then
+      errs+=("LOCAL_EXTRA_MODELS lists '$n' twice")
+      continue
+    fi
+    if [[ "$n" == "$LOCAL_ORCH_NAME" || "$n" == orch || "$n" == sub ]]; then
+      errs+=("LOCAL_EXTRA_MODELS: lane local-$n is already the built-in model")
+      continue
+    fi
+    names+=("$n")
+    k="${(U)n}"
+    for v in MODEL PORT BACKEND_PORT GB; do
+      [[ -z "$(_ferry_local_var "$n" "$v")" ]] && errs+=("local-$n: LOCAL_${k}_$v is not set")
+    done
+    for v in PORT BACKEND_PORT; do
+      p="$(_ferry_local_var "$n" "$v")"
+      [[ -z "$p" ]] && continue
+      if [[ "$p" != <-> ]] || (( p < 1 || p > 65535 )); then
+        errs+=("local-$n: LOCAL_${k}_$v '$p' is not a port number")
+      elif [[ -n "${owner[$p]-}" ]]; then
+        errs+=("local-$n: LOCAL_${k}_$v :$p collides with ${owner[$p]}")
+      else
+        owner[$p]="LOCAL_${k}_$v"
+      fi
+    done
+    v="$(_ferry_local_var "$n" GB)"
+    if [[ -n "$v" ]]; then
+      if [[ "$v" != <->(|.<->) ]]; then
+        errs+=("local-$n: LOCAL_${k}_GB must be a number of GB, not '$v'")
+      elif [[ -n "$budget" ]] && (( v > budget )); then
+        errs+=("local-$n needs ${v} GB, more than the ${budget} GB budget")
+      fi
+    fi
+    bin="$(_ferry_local_var "$n" BIN)"
+    if [[ -n "$bin" && ! -x "$bin/mlx_vlm.server" ]]; then
+      errs+=("local-$n: LOCAL_${k}_BIN has no executable mlx_vlm.server ($bin)")
+    fi
+  done
+  (( ${#errs} )) || return 0
+  local e
+  for e in "${errs[@]}"; do
+    print -r -- "Error: $e" >&2
+  done
+  return 1
+}
 MDNS_NAME="$(detect_mdns_name)"
 
 # Default cloud model for `ferry serve --cloud`.

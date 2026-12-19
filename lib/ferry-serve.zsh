@@ -352,6 +352,7 @@ _ferry_stop_litellm() {
 # _ferry_launch_local_ondemand <label> <port> <backend_port> <log> <backend_log>
 #                              <model> <draft|""> <kv_bits> <max_kv> <max_seqs> <apc_blocks> [draft_block]
 #                              [checkpoint_entries] [checkpoint_interval] [apc_memory_gb]
+#                              [bin_dir] [name] [ram_gb] [guard_dir] [budget_gb]
 # Put the local lane on <port> ON DEMAND (#8). What starts now is a small
 # stdlib supervisor (front/ferry_local_ondemand.py) that holds no model: the
 # first inference request makes it start mlx_vlm.server on the INTERNAL
@@ -361,27 +362,20 @@ _ferry_stop_litellm() {
 # under a guard tied to the supervisor by a pipe, so it cannot outlive it, even
 # on SIGKILL. Every governor flag is conditional, so passing "" for one drops
 # it from the server's command line rather than sending an empty value.
+# A non-empty bin_dir runs "$bin_dir/mlx_vlm.server" (a model that needs
+# another mlx-vlm); a non-empty guard_dir adds the memory guard flags (--name,
+# --ram-gb, --ram-budget-gb) so several local models share one budget.
 _ferry_launch_local_ondemand() {
   local label="$1" port="$2" backend_port="$3" log="$4" backend_log="$5"
   local model="$6" draft="$7" kv_bits="$8" max_kv="$9" max_seqs="${10}" apc_blocks="${11}" draft_block="${12:-}"
   local ckpt_entries="${13:-}" ckpt_interval="${14:-}" apc_mem_gb="${15:-}"
+  local bin_dir="${16:-}" name="${17:-}" ram_gb="${18:-}" guard_dir="${19:-}" budget="${20:-}"
   local py
   py="$(command -v python3 2>/dev/null)" || py=""
   if [[ -z "$py" ]]; then
     echo "Error: python3 is missing; the local lane's on-demand supervisor needs it."
     return 1
   fi
-
-  # APC is env-driven, not a flag. The supervisor, its guard and the server all
-  # inherit this env, so the pool size reaches the server whenever it starts.
-  export APC_ENABLED=1
-  [[ -n "$apc_blocks" ]] && export APC_NUM_BLOCKS="$apc_blocks"
-  # Snapshot slots, the in-between snapshot interval (0 = off) and the snapshot
-  # memory limit (LOCAL_ORCH_CHECKPOINT_* in ferry-core.zsh). Empty keeps
-  # mlx-vlm's own default.
-  [[ -n "$ckpt_entries" ]]  && export APC_CHECKPOINT_ENTRIES="$ckpt_entries"
-  [[ -n "$ckpt_interval" ]] && export APC_CHECKPOINT_INTERVAL_TOKENS="$ckpt_interval"
-  [[ -n "$apc_mem_gb" ]]    && export APC_MEMORY_MAX_GB="$apc_mem_gb"
 
   # Internal backend behind the supervisor: loopback bind is all it needs.
   # Binding 0.0.0.0 exposed unauthenticated inference to the LAN.
@@ -397,6 +391,12 @@ _ferry_launch_local_ondemand() {
   [[ -n "$kv_bits" ]]  && mlargs+=(--kv-bits "$kv_bits")
   [[ -n "$max_kv" ]]   && mlargs+=(--max-kv-size "$max_kv")
   [[ -n "$max_seqs" ]] && mlargs+=(--max-num-seqs "$max_seqs")
+  local server="mlx_vlm.server"
+  [[ -n "$bin_dir" ]] && server="$bin_dir/mlx_vlm.server"
+  local -a guardargs=()
+  if [[ -n "$guard_dir" ]]; then
+    guardargs=(--name "$name" --ram-guard-dir "$guard_dir" --ram-gb "$ram_gb" --ram-budget-gb "$budget")
+  fi
 
   echo ">>> [$label] $model  (on demand)"
   echo "        port   :$port -> mlx_vlm.server on 127.0.0.1:$backend_port when a request arrives"
@@ -404,19 +404,37 @@ _ferry_launch_local_ondemand() {
   echo "        start  bounded at ${LOCAL_START_TIMEOUT}s (FERRY_LOCAL_START_TIMEOUT)"
   echo "        draft=${draft:-none}${draft:+ block=${draft_block:-model default}}  KV gov kv-bits=${kv_bits:-off} max-kv=${max_kv:-off} seqs=${max_seqs:-off} apc-blocks=${apc_blocks:-off}"
   echo "        snapshots slots=${ckpt_entries:-default} interval=${ckpt_interval:-default} memory-gb=${apc_mem_gb:-default}"
+  [[ -n "$bin_dir" ]]   && echo "        bin    $server"
+  [[ -n "$guard_dir" ]] && echo "        memory ${ram_gb} GB of a ${budget} GB budget shared through $guard_dir"
   echo "        log    $log (supervisor), $backend_log (server)"
   _ferry_free_port "$backend_port"
   _ferry_reset_log "$log"
   _ferry_reset_log "$backend_log"
-  nohup "$py" "$APP_DIR/front/ferry_local_ondemand.py" \
-    --port "$port" \
-    --backend-port "$backend_port" \
-    --idle-secs "$LOCAL_IDLE_SECS" \
-    --start-timeout "$LOCAL_START_TIMEOUT" \
-    --model-id "$model" \
-    --backend-log "$backend_log" \
-    --marker ferry-local-ondemand-marker \
-    -- mlx_vlm.server "${mlargs[@]}" >> "$log" 2>&1 & disown
+  # A subshell, so this model's APC_* never reach the caller or the next
+  # model's launch. `&!` backgrounds and disowns in one step (a bare `disown`
+  # finds no job in a subshell and fails, which errexit would turn fatal).
+  (
+    # APC is env-driven, not a flag. The supervisor, its guard and the server all
+    # inherit this env, so the pool size reaches the server whenever it starts.
+    export APC_ENABLED=1
+    [[ -n "$apc_blocks" ]] && export APC_NUM_BLOCKS="$apc_blocks"
+    # Snapshot slots, the in-between snapshot interval (0 = off) and the snapshot
+    # memory limit (LOCAL_ORCH_CHECKPOINT_* in ferry-core.zsh). Empty keeps
+    # mlx-vlm's own default.
+    [[ -n "$ckpt_entries" ]]  && export APC_CHECKPOINT_ENTRIES="$ckpt_entries"
+    [[ -n "$ckpt_interval" ]] && export APC_CHECKPOINT_INTERVAL_TOKENS="$ckpt_interval"
+    [[ -n "$apc_mem_gb" ]]    && export APC_MEMORY_MAX_GB="$apc_mem_gb"
+    nohup "$py" "$APP_DIR/front/ferry_local_ondemand.py" \
+      --port "$port" \
+      --backend-port "$backend_port" \
+      --idle-secs "$LOCAL_IDLE_SECS" \
+      --start-timeout "$LOCAL_START_TIMEOUT" \
+      --model-id "$model" \
+      --backend-log "$backend_log" \
+      --marker ferry-local-ondemand-marker \
+      "${guardargs[@]}" \
+      -- "$server" "${mlargs[@]}" >> "$log" 2>&1 &!
+  )
 }
 
 # _ferry_wait_http <url> <label> [timeout-seconds] [mode]
@@ -756,6 +774,10 @@ cmd_up() {
     echo "   schematron-cloud  cloud  same model, kept name; never a fallback"
     echo "   local-orch   GPU     $LOCAL_MODEL_ORCH (+ DSpark draft), loaded on demand"
     echo "   local-sub    GPU     same server as local-orch"
+    if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+      _ferry_local_models_check || exit 1
+      _ferry_local_banner_lines
+    fi
     echo "================================================================="
 
     _ferry_free_port "$LOCAL_ORCH_PORT"
@@ -763,12 +785,18 @@ cmd_up() {
     # The local lane is ON DEMAND (#8): only its supervisor starts here, no
     # weights. The first local-orch/local-sub request loads the model (tens of
     # seconds cold), and it unloads after $LOCAL_IDLE_SECS idle.
-    _ferry_launch_local_ondemand "local-orch" "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_BACKEND_PORT" \
-      "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
-      "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
-      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
-      "$LOCAL_DRAFT_BLOCK_ORCH" \
-      "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
+    # With LOCAL_EXTRA_MODELS set, local-orch and every extra model run under
+    # one memory guard (ferry-local-models.zsh); empty keeps this launch as is.
+    if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+      _ferry_local_start_all || exit 1
+    else
+      _ferry_launch_local_ondemand "local-orch" "$LOCAL_ORCH_PORT" "$LOCAL_ORCH_BACKEND_PORT" \
+        "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
+        "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
+        "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
+        "$LOCAL_DRAFT_BLOCK_ORCH" \
+        "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
+    fi
 
     # litellm does NOT probe its backends at boot, so the front door comes up
     # right away. A local-orch/local-sub call while the model is unloaded waits
@@ -797,6 +825,7 @@ cmd_up() {
     # the model (the model loads on the first request, not here).
     _ferry_wait_http "http://127.0.0.1:$target_port/health/liveliness" "front"      120 readiness || true
     _ferry_wait_http "http://127.0.0.1:$LOCAL_ORCH_PORT/ferry/local" "local-orch (on demand)" 30 || true
+    [[ -n "${LOCAL_EXTRA_MODELS:-}" ]] && _ferry_local_wait_extras
 
     echo "================================================================="
     echo ">>> Stack up. Lanes served on http://$MDNS_NAME:$target_port/v1 :"
@@ -1092,6 +1121,12 @@ cmd_down() {
       lsof -ti tcp:"$_p" | xargs kill -9 2>/dev/null || true
     fi
   done
+  # The extra local models' supervisor and backend ports (LOCAL_EXTRA_MODELS).
+  for _p in $(_ferry_local_extra_ports); do
+    if lsof -nP -iTCP:"$_p" -sTCP:LISTEN >/dev/null 2>&1; then
+      lsof -ti tcp:"$_p" | xargs kill -9 2>/dev/null || true
+    fi
+  done
   
   # Terminate LiteLLM proxies. Both matchers plus the WAIT live in
   # _ferry_stop_litellm: `ferry down && ferry up` used to race, because litellm
@@ -1187,6 +1222,10 @@ cmd_reload_local() {
     exit 1
   fi
   local port="$LOCAL_ORCH_PORT" holder="" rc=0 waited=0 bound="${FERRY_RELOAD_LOCAL_WAIT:-300}" st="" pid=""
+  # Extra local models: check the whole list before anything is stopped.
+  if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+    _ferry_local_models_check || exit 1
+  fi
   holder=$(_ferry_port_holder "$port" ferry-local-ondemand-marker) || rc=$?
   if (( rc == 1 )); then
     echo "Error: the local lane is not running on :$port. Start it with: ferry up --with-local"
@@ -1218,13 +1257,22 @@ cmd_reload_local() {
     echo "Error: the local supervisor (pid $pid) did not stop within 30s."
     exit 1
   fi
-  _ferry_launch_local_ondemand "local-orch" "$port" "$LOCAL_ORCH_BACKEND_PORT" \
-    "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
-    "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
-    "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
-    "$LOCAL_DRAFT_BLOCK_ORCH" \
-    "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
+  if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+    # local-orch comes back under the memory guard, then each extra model's
+    # supervisor is restarted the same careful way.
+    _ferry_local_start_orch_guarded || exit 1
+  else
+    _ferry_launch_local_ondemand "local-orch" "$port" "$LOCAL_ORCH_BACKEND_PORT" \
+      "$LOCAL_ONDEMAND_LOG" "$LOCAL_ORCH_LOG" \
+      "$LOCAL_MODEL_ORCH" "$LOCAL_DRAFT_ORCH" \
+      "$LOCAL_ORCH_KV_BITS" "$LOCAL_ORCH_MAX_KV" "$LOCAL_ORCH_MAX_SEQS" "$LOCAL_ORCH_APC_BLOCKS" \
+      "$LOCAL_DRAFT_BLOCK_ORCH" \
+      "$LOCAL_ORCH_CHECKPOINT_ENTRIES" "$LOCAL_ORCH_CHECKPOINT_INTERVAL" "$LOCAL_ORCH_APC_MEMORY_GB"
+  fi
   _ferry_wait_http "http://127.0.0.1:$port/ferry/local" "local-orch (on demand)" 30 || true
+  if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+    _ferry_local_reload_extras || exit 1
+  fi
   echo ">>> Local lane reloaded; the model loads on the next request. Front door untouched."
 }
 

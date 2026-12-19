@@ -304,6 +304,34 @@ The local model is not a service that stays up: it comes up for a request, does 
 - **`local-orch` and `local-sub`: Inkling-2-Mini, MLX 4-bit** (`lmstudio-community/Inkling-2-Mini-MLX-4bit`, ~16 GB). One `mlx_vlm.server` on internal `127.0.0.1:8092` serves both lane names, so the driver and the fan-out workers share one resident copy of the weights. It runs with a **DSpark speculative drafter** (`~/.local/share/llm-ferry/drafters/Inkling-2-Mini-DSpark`, ~0.6 GB, built by `ferry install --with-local` from the MTP head of `thinkingmachines/Inkling-2-Mini` via `mlx_vlm.split_mtp`) passed with `--draft-block-size 5`: about 56 tok/s decode through `mlx_vlm.server`, peak memory about 22 GB. KV quantization is off by default on this lane, because draft verification crashes on a quantized KV cache. mlx-vlm is pinned to 0.8.1. Since v1.56.0 the server is loaded on demand (below); port 8093 is its internal port.
 - **Retired in v1.55.0:** the Qwen3.8-27B nvfp4 (`local-orch`), Nemotron 3 Nano (`local-sub`, :8093) and Schematron-8B (`schematron`, :8100) local lanes. `./host-reset.sh` rewrites a route config that still points at them, with a backup, and `ferry down` still frees the retired ports.
 
+### Several local models
+
+Inkling stays the built-in model (`local-orch`, `local-sub`, and also `local-inkling`; set `LOCAL_ORCH_NAME` to rename that third lane). Further models run beside it, each with its own on-demand supervisor and lane `local-<name>`. Nothing changes until you list one: with `LOCAL_EXTRA_MODELS` empty (the default) the stack launches exactly as before.
+
+- `LOCAL_EXTRA_MODELS="qwen"`: space-separated names, lower-case letters and digits.
+- Per name, with the name in upper case: `LOCAL_QWEN_MODEL` (HF id), `LOCAL_QWEN_PORT` (the supervisor, what the route config points at), `LOCAL_QWEN_BACKEND_PORT` (internal) and `LOCAL_QWEN_GB` (peak memory estimate) are required. 8102 and 8103 are free for the first extra model.
+- Optional: `LOCAL_QWEN_BIN` (a directory holding the `mlx_vlm.server` this model needs, for a model that wants another mlx-vlm version; empty uses the one on `PATH`), and `_DRAFT`, `_DRAFT_BLOCK`, `_KV_BITS`, `_MAX_KV` (default `LOCAL_MAX_KV`), `_MAX_SEQS` (default `LOCAL_MAX_SEQS`), `_APC_BLOCKS`, `_CHECKPOINT_ENTRIES`, `_CHECKPOINT_INTERVAL`, `_APC_MEMORY_GB`, which mean what the `LOCAL_ORCH_*` settings mean.
+- `LOCAL_ORCH_GB` (default 36) is Inkling's peak estimate. `LOCAL_RAM_BUDGET_GB` is the budget all loaded local models share; empty means 60% of the machine's RAM.
+- `ferry up` checks the whole list first and stops with an error for a bad name, a missing setting, a port that collides with another model or with one ferry uses, a `_BIN` with no `mlx_vlm.server`, or a model bigger than the budget on its own.
+
+**The memory guard.** With extra models configured, every local supervisor shares one guard (entries under `~/.local/state/llm-ferry/local-guard`). Before a model loads, its supervisor adds up what the others have loaded. If its own estimate would pass the budget, it asks the idle ones, oldest first, to unload. A model with a request in flight is never unloaded: the new request gets a 503 that starts with `memory guard:` and names what is loaded. Probes never load a model, and a model still unloads after `FERRY_LOCAL_IDLE_SECS` idle as before.
+
+**Seeing and wiring them.** `ferry local-models` lists each lane, its model, port, GB estimate and whether it is loaded (probes only), plus the budget. `ferry local-models --yaml` prints the route-config stanzas for the extra lanes and the `local-inkling` alias, to paste under `model_list:` in `~/.config/ferry/litellm.yaml`; it never edits that file. `litellm-route-example.yaml` carries a commented-out `local-qwen` stanza. `ferry reload-local` restarts the extra supervisors too, and `ferry down` frees their ports.
+
+Example, a second model that needs a newer mlx-vlm in its own venv, in `~/.config/ferry/secrets.env`:
+
+```bash
+LOCAL_EXTRA_MODELS="qwen"
+LOCAL_QWEN_MODEL="mlx-community/Qwen3.8-14B-4bit"
+LOCAL_QWEN_PORT=8102
+LOCAL_QWEN_BACKEND_PORT=8103
+LOCAL_QWEN_GB=14
+LOCAL_QWEN_BIN="$HOME/.venvs/mlx-vlm-next/bin"   # holds its own mlx_vlm.server
+LOCAL_QWEN_MAX_KV=32768
+```
+
+Then `ferry local-models --yaml`, paste the stanzas, and `ferry down && ferry up --with-local`.
+
 These are **defaults**: swap the model for an MLX-compatible one your Mac's unified memory can hold via `LOCAL_MODEL_ORCH` / `LOCAL_MODEL_SUB` in `lib/ferry-core.zsh` (then `./build.zsh`). While loaded, the Inkling server keeps ~16 GB of weights resident before any KV cache; the governor below keeps that safe, with per-lane overrides (`LOCAL_SUB_MAX_KV`, …) to shrink one lane without touching the others.
 
 ## Dashboards & observability

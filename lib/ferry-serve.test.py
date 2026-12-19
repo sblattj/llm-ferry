@@ -132,8 +132,11 @@ class TestShippedLaunchLines(unittest.TestCase):
     def test_the_mlx_launch_resets_and_appends(self):
         self.assertEqual(self.src.count('_ferry_reset_log "$log"'), 1)
         # On demand (#8): the server rides behind the supervisor's `--`, and the
-        # supervisor's own log is the one appended to.
-        self.assertEqual(self.src.count('-- mlx_vlm.server "${mlargs[@]}" >> "$log" 2>&1 & disown'), 1)
+        # supervisor's own log is the one appended to. The server is PATH's
+        # mlx_vlm.server unless a model names its own bin dir, and the launch
+        # runs in a subshell (no APC_* leak), so it disowns with `&!`.
+        self.assertEqual(self.src.count('-- "$server" "${mlargs[@]}" >> "$log" 2>&1 &!'), 1)
+        self.assertEqual(self.src.count('local server="mlx_vlm.server"'), 1)
         self.assertNotIn("nohup mlx_vlm.server", self.src)
 
     def test_reset_log_unlinks_rather_than_truncating(self):

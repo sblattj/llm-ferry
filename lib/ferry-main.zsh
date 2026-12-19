@@ -65,6 +65,7 @@ case "$COMMAND" in
   down)          cmd_down "$@" ;;
   reload)        cmd_reload ;;
   reload-local)  cmd_reload_local ;;
+  local-models)  cmd_local_models "$@" ;;
   status)        cmd_status "$@" ;;
   advertise)     cmd_advertise "$@" ;;
   tmux-key)      cmd_tmux_key "$@" ;;

@@ -29,10 +29,21 @@ kernel closes the pipe, the guard reads EOF and kills the backend. On start
 the supervisor also reaps a stale `mlx_vlm.server` left on its backend port by
 an earlier run, and refuses (without killing) a foreign process holding it.
 
+Several local models (LOCAL_EXTRA_MODELS) each run their own supervisor. With
+--ram-guard-dir they share a memory guard: before a start, a supervisor takes
+DIR/guard.lock, reads the other supervisors' entries (DIR/<name>.json: name,
+supervisor_pid, port, gb, since), and when the loaded total plus its own
+--ram-gb would pass --ram-budget-gb it asks idle peers, oldest first, to unload
+(POST /ferry/local/unload, a route that exists only with the guard on). If
+nothing idle is left to unload, the request fails with a 503 that names the
+loaded models. Without --ram-guard-dir nothing here reads or writes a file.
+
 Standard library only: `ferry up --local-orch` runs without litellm, and the
 tests run under plain python3.
 """
 import argparse
+import fcntl
+import glob
 import http.client
 import json
 import os
@@ -62,6 +73,9 @@ HOP_BY_HOP = {
 }
 DEFAULT_IDLE_SECS = 300
 DEFAULT_START_TIMEOUT = 600
+GUARD_LOCK_TIMEOUT = 30     # bounded wait for DIR/guard.lock
+GUARD_PROBE_TIMEOUT = 3     # GET a peer's /ferry/local
+GUARD_UNLOAD_TIMEOUT = 90   # POST a peer's unload: covers its _stop_proc
 
 
 def log(msg):
@@ -140,6 +154,150 @@ class StartError(Exception):
     pass
 
 
+# ── the memory guard shared by several supervisors ───────────────────────────
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def peer_request(port, method, path, timeout):
+    """(status, parsed JSON or None) from a peer supervisor; (None, None) on error."""
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        try:
+            c.request(method, path, body=b"" if method == "POST" else None,
+                      headers={"Content-Length": "0"} if method == "POST" else {})
+            r = c.getresponse()
+            body = r.read()
+        finally:
+            c.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        return None, None
+    try:
+        return r.status, json.loads(body or b"null")
+    except ValueError:
+        return r.status, None
+
+
+class RamGuard:
+    """One supervisor's view of the shared memory budget (see the module doc).
+
+    Each supervisor owns DIR/<name>.json while its backend is starting or
+    loaded. The lock is held while deciding and while asking peers to unload,
+    never while this model loads, and a peer answers an unload with its own
+    Backend.cond only, so no supervisor waits on another's guard.lock.
+    """
+
+    def __init__(self, gdir, name, gb, budget, port, lock_timeout=GUARD_LOCK_TIMEOUT):
+        self.dir = gdir
+        self.name = name
+        self.gb = float(gb)
+        self.budget = float(budget)
+        self.port = port
+        self.lock_timeout = lock_timeout
+        self.entry = os.path.join(gdir, "%s.json" % name)
+
+    def _lock(self):
+        os.makedirs(self.dir, exist_ok=True)
+        fd = os.open(os.path.join(self.dir, "guard.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self.lock_timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise StartError("memory guard: %s/guard.lock still held after %ss"
+                                     % (self.dir, self.lock_timeout))
+                time.sleep(0.05)
+
+    def others(self):
+        """Live entries of the other supervisors, oldest first; stale ones are deleted."""
+        out = []
+        for path in glob.glob(os.path.join(self.dir, "*.json")):
+            if os.path.abspath(path) == os.path.abspath(self.entry):
+                continue
+            try:
+                with open(path) as f:
+                    e = json.load(f)
+                pid = int(e["supervisor_pid"])
+                e["gb"] = float(e["gb"])
+                int(e["port"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if pid == os.getpid():
+                continue
+            if not pid_alive(pid):
+                log("memory guard: dropping a stale entry %s (supervisor pid %d is gone)"
+                    % (os.path.basename(path), pid))
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            out.append(e)
+        out.sort(key=lambda e: float(e.get("since") or 0))
+        return out
+
+    def _write_entry(self):
+        tmp = "%s.%d.tmp" % (self.entry, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump({"name": self.name, "supervisor_pid": os.getpid(), "port": self.port,
+                       "gb": self.gb, "since": time.time()}, f)
+        os.replace(tmp, self.entry)
+
+    def reserve(self):
+        """Make room for this model, then claim it; raise StartError if it cannot fit."""
+        fd = self._lock()
+        try:
+            others = self.others()
+            if sum(e["gb"] for e in others) + self.gb > self.budget:
+                for e in list(others):
+                    code, st = peer_request(e["port"], "GET", "/ferry/local", GUARD_PROBE_TIMEOUT)
+                    if code != 200 or not isinstance(st, dict) or st.get("inflight") != 0:
+                        continue
+                    code, res = peer_request(e["port"], "POST", "/ferry/local/unload",
+                                             GUARD_UNLOAD_TIMEOUT)
+                    if code == 200 and isinstance(res, dict) and res.get("unloaded"):
+                        log("memory guard: unloaded idle %s (%s GB) to make room"
+                            % (e.get("name"), fmt_gb(e["gb"])))
+                    others = self.others()
+                    if sum(x["gb"] for x in others) + self.gb <= self.budget:
+                        break
+            loaded = sum(e["gb"] for e in others)
+            if loaded + self.gb > self.budget:
+                raise StartError(
+                    "memory guard: %s GB loaded (%s) + %s GB > budget %s GB; nothing idle to unload"
+                    % (fmt_gb(loaded), ", ".join(str(e.get("name")) for e in others),
+                       fmt_gb(self.gb), fmt_gb(self.budget)))
+            self._write_entry()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def release(self):
+        try:
+            os.remove(self.entry)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log("memory guard: could not remove %s: %s" % (self.entry, e))
+
+
+def fmt_gb(x):
+    x = float(x)
+    return str(int(x)) if x == int(x) else str(x)
+
+
 # ── the backend lifecycle ─────────────────────────────────────────────────────
 
 class Backend:
@@ -152,8 +310,9 @@ class Backend:
     """
 
     def __init__(self, cmd, port, idle_secs, start_timeout, backend_log=None,
-                 stale_match=("mlx_vlm.server",)):
+                 stale_match=("mlx_vlm.server",), guard=None):
         self.cmd = list(cmd)
+        self.guard = guard
         self.port = port
         self.idle_secs = idle_secs
         self.start_timeout = start_timeout
@@ -195,9 +354,16 @@ class Backend:
                 self.cond.wait(timeout=min(remaining, 1.0))
                 if self.state == "stopped" and self.last_error and self._failed_recently:
                     raise StartError(self.last_error)
-        # We own the start.
+        # We own the start. The memory guard (if any) runs first, outside
+        # self.cond, so probes and an unload request are never blocked by it.
         try:
-            self._start()
+            if self.guard is not None:
+                self.guard.reserve()
+            try:
+                self._start()
+            except StartError:
+                self._guard_release()
+                raise
         except StartError as e:
             with self.cond:
                 self.state = "stopped"
@@ -230,7 +396,7 @@ class Backend:
     def status(self):
         with self.cond:
             idle_for = time.monotonic() - self.last_activity
-            return {
+            st = {
                 "state": self.state,
                 "backend_pid": self.backend_pid(),
                 "guard_pid": self.proc.pid if self.proc else None,
@@ -242,6 +408,35 @@ class Backend:
                 "stops": self.stops,
                 "last_error": self.last_error,
             }
+        if self.guard is not None:
+            st["name"] = self.guard.name
+            st["ram_gb"] = self.guard.gb
+            st["ram_budget_gb"] = self.guard.budget
+        return st
+
+    def _guard_release(self):
+        if self.guard is not None:
+            self.guard.release()
+
+    def unload(self):
+        """A peer's memory guard asks for room: stop a loaded, idle backend.
+        Returns (True, 0) when stopped, else (False, inflight)."""
+        with self.cond:
+            if self.state != "ready" or self.inflight > 0:
+                return False, self.inflight
+            if self.proc is None or self.proc.poll() is not None:
+                self._mark_dead_locked("backend exited unexpectedly (rc=%s)" % (
+                    self.proc.returncode if self.proc else "?"))
+                return True, 0
+            self.state = "stopping"
+        log("a peer's memory guard asked for room: stopping the idle backend")
+        self._stop_proc()
+        self._guard_release()
+        with self.cond:
+            self.state = "stopped"
+            self.stops += 1
+            self.cond.notify_all()
+        return True, 0
 
     def backend_pid(self):
         if not self.proc or self.proc.poll() is not None:
@@ -269,6 +464,7 @@ class Backend:
             self.state = "stopping"
         log("idle %ss with nothing in flight: stopping the backend" % self.idle_secs)
         self._stop_proc()
+        self._guard_release()
         with self.cond:
             self.state = "stopped"
             self.stops += 1
@@ -278,6 +474,7 @@ class Backend:
         with self.cond:
             self.state = "stopping"
         self._stop_proc()
+        self._guard_release()
         with self.cond:
             self.state = "stopped"
             self.cond.notify_all()
@@ -289,6 +486,7 @@ class Backend:
         self.last_error = why
         self._close_pipe()
         self.proc = None
+        self._guard_release()
         self.state = "stopped"
         self.cond.notify_all()
 
@@ -481,6 +679,13 @@ def make_handler(backend, model_id):
         def _handle(self):
             if is_probe(self.command, self.path):
                 return self._probe()
+            if (backend.guard is not None and self.command == "POST"
+                    and self.path.split("?", 1)[0].rstrip("/") == "/ferry/local/unload"):
+                self._read_body()
+                done, inflight = backend.unload()
+                if done:
+                    return self._json(200, {"unloaded": True})
+                return self._json(409, {"unloaded": False, "inflight": inflight})
             body = self._read_body()
             try:
                 backend.acquire()
@@ -566,13 +771,26 @@ def main(argv=None):
     ap.add_argument("--backend-log", default=None)
     ap.add_argument("--model-id", default="local")
     ap.add_argument("--marker", default=MARKER, help="argv sentinel for ferry down")
+    ap.add_argument("--name", default=None, help="this model's name in the memory guard")
+    ap.add_argument("--ram-guard-dir", default=None,
+                    help="share a memory budget with the other supervisors using this dir")
+    ap.add_argument("--ram-gb", type=float, default=None, help="this model's peak GB estimate")
+    ap.add_argument("--ram-budget-gb", type=float, default=None, help="the shared budget in GB")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="-- backend command line")
     a = ap.parse_args(argv)
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not cmd:
         ap.error("missing the backend command after --")
 
-    backend = Backend(cmd, a.backend_port, a.idle_secs, a.start_timeout, a.backend_log)
+    guard = None
+    if a.ram_guard_dir:
+        if not a.name or a.ram_gb is None or a.ram_budget_gb is None:
+            ap.error("--ram-guard-dir needs --name, --ram-gb and --ram-budget-gb")
+        if not all(ch.isalnum() or ch in "-_" for ch in a.name):
+            ap.error("--name may hold only letters, digits, '-' and '_'")
+        guard = RamGuard(a.ram_guard_dir, a.name, a.ram_gb, a.ram_budget_gb, a.port)
+    backend = Backend(cmd, a.backend_port, a.idle_secs, a.start_timeout, a.backend_log,
+                      guard=guard)
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
     # socketserver's default listen backlog is 5: a burst of concurrent agent
@@ -602,6 +820,9 @@ def main(argv=None):
     threading.Thread(target=reaper, daemon=True).start()
     log("listening on %s:%d; backend :%d starts on demand, stops after %ss idle (start timeout %ss)"
         % (a.host, a.port, a.backend_port, a.idle_secs, a.start_timeout))
+    if guard is not None:
+        log("memory guard on: %s needs %s GB of a %s GB budget shared through %s"
+            % (guard.name, fmt_gb(guard.gb), fmt_gb(guard.budget), guard.dir))
     try:
         server.serve_forever(poll_interval=0.25)
     finally:

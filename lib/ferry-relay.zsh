@@ -133,6 +133,11 @@ cmd_relay() {
   # local-schematron ports, kept reserved so a pre-v1.55.0 server still
   # holding one is never shadowed.
   local reserved="$PORT,8091,$SHARE_PORT,$HF_PORT,$PROXY_PORT,$LOCAL_ORCH_PORT,8093,8100,$SCHEMATRON_PORT,$relay_port,$VNC_PORT"
+  # The extra local models' supervisor and backend ports (LOCAL_EXTRA_MODELS).
+  local _xp
+  for _xp in $(_ferry_local_extra_ports); do
+    reserved+=",$_xp"
+  done
 
   if (( ! foreground )); then
     local _holder _rc

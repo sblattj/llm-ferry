@@ -461,6 +461,22 @@ model_list:
       public: true        # advertised in /v1/models
       id: local-sub-mlx
 
+  # A second local model beside Inkling (LOCAL_EXTRA_MODELS="qwen" and the
+  # LOCAL_QWEN_* settings; README "Several local models"). Its own on-demand
+  # supervisor listens on LOCAL_QWEN_PORT. `ferry local-models --yaml` prints
+  # this stanza with your values, plus `local-inkling`, another name for the
+  # local-orch server. Uncomment once the model is configured, then: ferry reload
+  #
+  # - model_name: local-qwen
+  #   litellm_params:
+  #     model: openai/mlx-community/Qwen3.8-14B-4bit
+  #     api_base: http://127.0.0.1:8102/v1
+  #     api_key: "local"
+  #     timeout: 1800
+  #   model_info:
+  #     public: true        # advertised in /v1/models
+  #     id: local-qwen-mlx
+
   # =========================================================================
   # Claude subscription (OAuth) — Path A lane block (2026-09-13)
   # =========================================================================

@@ -69,6 +69,12 @@ Commands:
                        (re-reads LOCAL_ORCH_* from ferry-core.zsh and
                        ~/.config/ferry/secrets.env); the front door and the cloud
                        lanes stay up. Waits, bounded, until nothing is in flight.
+                       With LOCAL_EXTRA_MODELS set it restarts their supervisors too.
+  local-models       [Host] List the local models (local-orch and LOCAL_EXTRA_MODELS):
+                       lane, model, port, GB estimate, loaded or not, and the shared
+                       memory budget. Probes only; never loads a model.
+                       [--yaml] prints the route-config stanzas for the extra lanes
+                       and the local-<LOCAL_ORCH_NAME> alias (edits nothing).
   status             [Dual] Show server listeners, active models, and client test commands
                        [--advertise auto|lan|zerotier|IPv4] picks the Blink/iOS ssh line address
   update             [Dual] Catch this machine up. Detects host vs client from

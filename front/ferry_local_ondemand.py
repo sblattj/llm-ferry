@@ -358,7 +358,10 @@ class Backend:
         # self.cond, so probes and an unload request are never blocked by it.
         try:
             if self.guard is not None:
-                self.guard.reserve()
+                try:
+                    self.guard.reserve()
+                except OSError as e:
+                    raise StartError("memory guard: %s" % e)
             try:
                 self._start()
             except StartError:

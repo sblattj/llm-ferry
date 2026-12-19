@@ -167,6 +167,8 @@ class TestValidator(unittest.TestCase):
         self.assertFails("LOCAL_QWEN_GB must be a number", LOCAL_QWEN_GB="lots")
         # control: exactly the budget fits
         self.assertEqual(self.check(LOCAL_QWEN_GB="40", LOCAL_ORCH_GB="40"), (0, ""))
+        # without extras the guard is off, so the orch size is not held to the budget
+        self.assertEqual(self.check(LOCAL_EXTRA_MODELS="", LOCAL_ORCH_GB="50"), (0, ""))
 
     def test_a_bin_without_mlx_vlm_server(self):
         self.assertFails("LOCAL_QWEN_BIN has no executable mlx_vlm.server",
@@ -313,6 +315,17 @@ class TestExtrasLaunch(LaunchHarness):
         self.assertIn(">>> [local-qwen] org/Qwen  (on demand)", out)
         self.assertIn("bin    /opt/mlx-next/bin/mlx_vlm.server", out)
         self.assertTrue(os.path.isdir(guard))
+
+    def test_a_bad_config_stops_up_before_anything_is_stopped(self):
+        up = fn(self.src, "cmd_up")
+        check = up.find('  if [[ "$LAUNCH_MODE" == "stack" && -n "${LOCAL_EXTRA_MODELS:-}" ]]; then\n'
+                        '    _ferry_local_models_check || exit 1\n  fi')
+        self.assertNotEqual(check, -1, "the stack check is missing from cmd_up")
+        self.assertEqual(up.count("_ferry_local_models_check"), 1)
+        for teardown in ('_ferry_stop_litellm "$target_port"', '_ferry_free_port "$target_port"',
+                         '_ferry_free_port "$LOCAL_ORCH_PORT"'):
+            with self.subTest(teardown=teardown):
+                self.assertLess(check, up.index(teardown))
 
     def test_the_stack_banner_lists_each_extra(self):
         r = zsh("\n".join(["set -eu", PORTS, "D=/x"] + list(self.CONFIG)

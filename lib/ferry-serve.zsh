@@ -698,6 +698,11 @@ cmd_up() {
   # listener before it finishes writing its log), then clear whatever else holds the
   # port. Doing only the port check lets a still-shutting-down litellm survive into
   # the launch below and corrupt the fresh log — see _ferry_reset_log.
+  # A bad LOCAL_EXTRA_MODELS config stops `ferry up` here, before anything
+  # running is touched, so a typo never takes the door down.
+  if [[ "$LAUNCH_MODE" == "stack" && -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
+    _ferry_local_models_check || exit 1
+  fi
   _ferry_stop_litellm "$target_port"
   if [[ "$LAUNCH_MODE" == "schematron" ]]; then
     # A COMPANION door: its port is nobody's by default, so anything still
@@ -775,7 +780,6 @@ cmd_up() {
     echo "   local-orch   GPU     $LOCAL_MODEL_ORCH (+ DSpark draft), loaded on demand"
     echo "   local-sub    GPU     same server as local-orch"
     if [[ -n "${LOCAL_EXTRA_MODELS:-}" ]]; then
-      _ferry_local_models_check || exit 1
       _ferry_local_banner_lines
     fi
     echo "================================================================="

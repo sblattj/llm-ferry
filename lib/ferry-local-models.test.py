@@ -180,6 +180,19 @@ class TestGuard(GuardHarness):
         self.assertIn(b"[DONE]", out["r"][1])
         self.assertEqual(a.pids(), [apid])
 
+    def test_a_broken_guard_dir_fails_the_start_and_does_not_hang(self):
+        # An OSError in the guard (here the dir is a plain file) must end the
+        # start as a 503, not leave the lane stuck in "starting".
+        os.makedirs(self.tmp, exist_ok=True)
+        with open(self.guard, "w") as f:
+            f.write("not a dir")
+        a = self.sup("a")
+        code, body = a.chat()
+        self.assertEqual(code, 503, body)
+        self.assertIn("memory guard: ", json.loads(body)["error"]["message"])
+        self.assertEqual(a.pids(), [], "A started a backend without the guard")
+        self.assertEqual(a.status()["state"], "stopped")
+
     def test_a_budget_that_fits_both_loads_both(self):
         a, b = self.sup("a", budget=50), self.sup("b", budget=50)
         self.assertEqual(a.chat()[0], 200)

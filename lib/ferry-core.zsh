@@ -436,7 +436,7 @@ _ferry_local_models_check() {
   fi
   if [[ "$LOCAL_ORCH_GB" != <->(|.<->) ]]; then
     errs+=("LOCAL_ORCH_GB must be a number of GB, not '$LOCAL_ORCH_GB'")
-  elif [[ -n "$budget" ]] && (( LOCAL_ORCH_GB > budget )); then
+  elif [[ -n "$budget" && -n "${LOCAL_EXTRA_MODELS:-}" ]] && (( LOCAL_ORCH_GB > budget )); then
     errs+=("local-$LOCAL_ORCH_NAME needs ${LOCAL_ORCH_GB} GB, more than the ${budget} GB budget")
   fi
   # Ports ferry already owns. 8091 is the dashboard; 8093 is local-orch's

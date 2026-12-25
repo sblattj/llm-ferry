@@ -45,7 +45,7 @@ jobs:
           PRXREF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Codex 6.2 Sol through the Codex CLI on the runner's ChatGPT login.
           PRXREF_LLM_BACKEND: codex-cli
-          PRXREF_LLM_MODELS: no-such/model-scratch-proof
+          PRXREF_LLM_MODELS: gpt-6.2-sol
           PRXREF_LLM_REASONING_EFFORT: ${{ vars.PRXREF_LLM_REASONING_EFFORT || 'medium' }}
           # Per-WORKER-CHUNK completion budget, not a per-run one. Needs the
           # literal fallback because an unset repository variable renders as

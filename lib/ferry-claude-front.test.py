@@ -81,8 +81,8 @@ class ClaudeOAuthHookTests(unittest.TestCase):
 
     def test_tagged_by_api_key_gets_bearer_and_cloaked_headers(self):
         info = self._fresh()
-        out = info.validate_environment({}, "claude-opus-4.5", [], {},
-                                        {"model": "claude-oauth/claude-opus-4.5"},
+        out = info.validate_environment({}, "claude-opus-5-6", [], {},
+                                        {"model": "claude-oauth/claude-opus-5-6"},
                                         api_key="claude-oauth")
         self.assertEqual(out["Authorization"], f"Bearer {BEARER}")
         self.assertNotIn("x-api-key", out)

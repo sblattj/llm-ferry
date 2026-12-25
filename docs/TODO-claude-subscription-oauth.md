@@ -129,6 +129,6 @@ Five pieces (plus the route config, already landed):
   The token engine MUST serialize refreshes (file lock) and treat a rejected
   refresh token as "re-login required", surfaced by `ferry auth-claude
   status`, never silently retried in a loop.
-- **Model-name drift.** `claude-oauth/claude-opus-4.5` (etc.) strings must
+- **Model-name drift.** `claude-oauth/claude-opus-5-6` (etc.) strings must
   match what the provider seam accepts; rename in one place per the claiming
   rule when Anthropic version-suffixes change.

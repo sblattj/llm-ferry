@@ -522,7 +522,7 @@ model_list:
   # `public` — a hop routes by name but must never be advertised.
   - model_name: claude-opus
     litellm_params:
-      model: claude-oauth/claude-opus-4.5
+      model: claude-oauth/claude-opus-5-6
       api_key: "claude-oauth"     # placeholder; the provider seam reads auth.json
       timeout: 600
     model_info:
@@ -531,7 +531,7 @@ model_list:
 
   - model_name: claude-sonnet
     litellm_params:
-      model: claude-oauth/claude-sonnet-4.5
+      model: claude-oauth/claude-sonnet-5-6
       api_key: "claude-oauth"     # placeholder; the provider seam reads auth.json
       timeout: 600
     model_info:
@@ -540,7 +540,7 @@ model_list:
 
   - model_name: claude-haiku
     litellm_params:
-      model: claude-oauth/claude-haiku-4.5
+      model: claude-oauth/claude-haiku-5-5
       api_key: "claude-oauth"     # placeholder; the provider seam reads auth.json
       timeout: 600
     model_info:
@@ -586,7 +586,7 @@ model_list:
   # lands on the cheapest provider, not the fastest.
   - model_name: claude-opus-or
     litellm_params:
-      model: openrouter/anthropic/claude-opus-4.5
+      model: openrouter/anthropic/claude-opus-5.6
       api_key: os.environ/OPENROUTER_API_KEY
       timeout: 600
       stream_timeout: 60
@@ -598,7 +598,7 @@ model_list:
 
   - model_name: claude-sonnet-or
     litellm_params:
-      model: openrouter/anthropic/claude-sonnet-4.5
+      model: openrouter/anthropic/claude-sonnet-5.6
       api_key: os.environ/OPENROUTER_API_KEY
       timeout: 600
       stream_timeout: 60
@@ -610,7 +610,7 @@ model_list:
 
   - model_name: claude-haiku-or
     litellm_params:
-      model: openrouter/anthropic/claude-haiku-4.5
+      model: openrouter/anthropic/claude-haiku-5.5
       api_key: os.environ/OPENROUTER_API_KEY
       timeout: 600
       stream_timeout: 60

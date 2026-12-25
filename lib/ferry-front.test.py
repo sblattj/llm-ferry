@@ -2407,8 +2407,8 @@ model_list:
   - {model_name: domestic.heavy, litellm_params: {model: chatgpt/responses/gpt-5.6-sol}}
   - {model_name: international.heavy, litellm_params: {model: zai/glm-5.3}}
   - {model_name: international.heavy-kimi, litellm_params: {model: anthropic/k3}}
-  - {model_name: claude-opus, litellm_params: {model: claude-oauth/claude-opus-4.5}}
-  - {model_name: claude-opus-or, litellm_params: {model: openrouter/anthropic/claude-opus-4.5}}
+  - {model_name: claude-opus, litellm_params: {model: claude-oauth/claude-opus-5-6}}
+  - {model_name: claude-opus-or, litellm_params: {model: openrouter/anthropic/claude-opus-5.6}}
 router_settings:
   fallbacks: [{"international.heavy": ["international.heavy-kimi"]}, {"domestic.heavy": []}]
 """)

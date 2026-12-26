@@ -134,8 +134,6 @@ Commands:
                        claude-ferry / claude-ferry-local wrappers (cloud: heavy/flash,
                        local: local-orch/local-sub) and records the lane map
                         ferry claude [--host H] [--port P] [--wrappers]
-  auth-claude        [Dual] Claude Pro/Max subscription OAuth (browser PKCE)
-                        ferry auth-claude login | status | refresh | logout [--force]
   auth-copilot       [Host] GitHub Copilot subscription sign-in for github_copilot/* lanes
                         ferry auth-copilot login | import | status | refresh | models | logout
   cline              [Dual] Point Cline (VS Code) at this ferry host: writes

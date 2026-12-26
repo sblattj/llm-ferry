@@ -3,8 +3,7 @@
 Facts source: `~/code/llm-ferry/README.md` + `LICENSE` (MIT, © 2026 Stephen Blatt).
 Repo: https://github.com/sblattj/llm-ferry — macOS/Linux, single-file CLI (zsh + python3 stdlib),
 fronts 3 local MLX (`mlx_vlm.server`) lanes + cloud providers behind a LiteLLM proxy on one
-OpenAI-compatible endpoint (`:8090`), with named fallback chains, subscription-OAuth lanes
-(`ferry auth-claude login`), LAN client onboarding (`curl | zsh`), Signal Studio dashboards.
+OpenAI-compatible endpoint (`:8090`), with named fallback chains, LAN client onboarding (`curl | zsh`), Signal Studio dashboards.
 
 ## Canonical 1-line description
 

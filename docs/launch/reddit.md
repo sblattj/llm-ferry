@@ -14,22 +14,18 @@ Repo: https://github.com/sblattj/llm-ferry · MIT · macOS/Linux · single-file 
 
 **Self-promo posture:** Community is technically tolerant of dev posts if you're the author, transparent, and deliver numbers/details. No hard "no promo" rule, but low-effort link drops get removed; text post + engagement expected. Flair "Resources" or "Discussion" as appropriate.
 
-**Title:** I turned one Mac into an OpenAI-compatible LAN gateway for local MLX models *and* my Claude/ChatGPT subscriptions — with a KV-cache governor that cut peak GPU memory 97 GB → 56 GB
+**Title:** I turned one Mac into an OpenAI-compatible LAN gateway for local MLX models *and* my ChatGPT plan — with a KV-cache governor that cut peak GPU memory 97 GB → 56 GB
 
 **Body:**
 
 I got tired of my Apple-silicon Mac being the only machine that could run local models, and of my API keys living in dotfiles on every laptop — so I built **llm-ferry**: one host runs MLX models locally *and* proxies your own cloud keys, exposing a single OpenAI-compatible endpoint (`/v1/chat/completions`, `/v1/models`) for everything on the LAN. It also speaks Anthropic `/v1/messages`, so Claude Code runs on it directly.
-
-The new v1.37.0 bit: **subscription OAuth lanes.** `ferry auth-claude login` does a browser PKCE flow and serves `claude-*` traffic from a Claude Pro/Max subscription (there's a matching ChatGPT-subscription lane). Each subscription lane carries a metered OpenRouter fallback hop, so an exhausted subscription degrades to pay-per-token instead of erroring your client.
-
-**Honesty corner:** the subscription lane works by making requests that look like they come from the first-party coding client. That is squarely **ToS-gray** — you're using compute you paid for through an interface the provider didn't sanction. If that bothers you, the cloud-key lanes and local lanes are the boring, compliant parts. The OAuth body-cloak isn't finished yet either; headers are cloaked, the request body isn't.
 
 Numbers from the local side (128 GB M5 Max, 121k-token agentic session): stock mlx-vlm launch kept full fp16 KV for every request in the APC prefix cache and peaked at **97 GB phys_footprint** (wired ceiling ~90–100 GB → OOM territory). The KV governor (4-bit KV + bounded APC pool + concurrent-seq cap) brings the same session to **56 GB peak / 35 GB idle**, decoding **~60% faster** (32 vs 20 tok/s at 64k context).
 
 Stack: single-file zsh + python3-stdlib CLI; litellm/MLX arrive via uv only when you serve. Routes are named lanes with explicit fallback chains, editable in a visual editor. Repo: https://github.com/sblattj/llm-ferry — happy to answer architecture questions.
 
 **Comment-engagement plan:**
-- *"How is the OAuth lane not a ban?"* → Agree it's ToS-gray up front, describe the header-cloak mechanism at a high level, note no account has been flagged yet but present it as a personal-use risk the user accepts, not a recommendation. Don't help anyone scale it.
+- *"Can it use my Claude plan?"* → No. Anthropic keeps that sign-in for Claude Code and its own apps, so the Claude lanes use an API key. Claude Code itself can still point at ferry.
 - *"Why not just LiteLLM proxy / Ollama?"* → It's built on litellm; the delta is the LAN job: one-curl client onboarding, MLX lane launching, named fallback chains preconfigured, key isolation. Link the honest comparison table.
 - *"Benchmarks?"* → Give the KV numbers with the exact measurement conditions (model, context length, tok/s, memory) and offer the bench script in `scripts/bench-models.py`.
 - *"Does it work on Linux?"* → Yes, cloud-proxy mode; MLX is Apple-silicon only.
@@ -76,12 +72,12 @@ The house rule now: one box holds the secrets, everything else is a thin client.
 
 **Body:**
 
-If you have an Apple-silicon Mac with unified memory sitting mostly idle, **llm-ferry** makes it the inference box for the whole house: it runs local models on the Mac's GPU via MLX and/or fronts your Claude Pro/Max and ChatGPT subscriptions plus API keys, then exposes one OpenAI-compatible endpoint on your LAN. Your laptop's editor, another family member's machine, a phone — they all just point at `your-mac.local` and work.
+If you have an Apple-silicon Mac with unified memory sitting mostly idle, **llm-ferry** makes it the inference box for the whole house: it runs local models on the Mac's GPU via MLX and/or fronts your ChatGPT plan plus API keys, then exposes one OpenAI-compatible endpoint on your LAN. Your laptop's editor, another family member's machine, a phone — they all just point at `your-mac.local` and work.
 
 What the Mac gets to do:
 
 - **Local MLX serving with real memory discipline** — the built-in KV-cache governor took a 121k-token session from **97 GB → 56 GB peak GPU** (35 GB idle) and made decoding **~60% faster** on a 128 GB M5 Max. It ships tuned lanes: a 27B orchestrator with speculative decoding, a cheap MoE worker lane, an HTML→JSON extraction model.
-- **Subscriptions as backends (new in v1.37.0)** — one browser login per provider and your existing Claude Pro/Max or ChatGPT plan serves the house, with automatic metered fallback when a plan runs dry.
+- **Your ChatGPT plan as a backend**: one browser login on the host, with metered fallback hops for when the plan runs dry.
 - **Signal Studio** — a built-in visual editor for fallback routes with live request metrics, designed for desktop, iPad, and phone, so you can reroute from the couch.
 - **Zero-install clients** — other Macs onboard with one `curl | zsh`; keys stay on the host only.
 
@@ -92,6 +88,6 @@ Repo, screenshots, and docs: https://github.com/sblattj/llm-ferry — I'm the de
 **Comment-engagement plan:**
 - *"Will it run on my 16 GB MacBook Air?"* → Be honest: it's designed for a *host* with big unified memory (48 GB+ realistically); a small Mac can still be a cloud-proxy-only host or a client.
 - *"GUI?"* → Yes — Signal Studio is the browser dashboard served by the host; the CLI is for setup. Point to the desktop/tablet/phone screenshots.
-- *"Subscription OAuth — will my account get banned?"* → Same honesty as LocalLLaMA: it's a gray area, personal use, your call; compliant API-key mode is the default path.
+- *"Can it use my Claude plan?"* → No, the Claude lanes use an API key. Anthropic keeps the plan sign-in for its own apps.
 - *"Why not just Ollama/LM Studio on the Mac?"* → They're runtimes for one machine; ferry is the sharing layer across the house plus cloud lanes in the same endpoint.
 - Reply fast to install issues; offer the FAQ and deep-dive docs links rather than re-explaining inline.

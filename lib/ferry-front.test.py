@@ -2407,7 +2407,7 @@ model_list:
   - {model_name: domestic.heavy, litellm_params: {model: chatgpt/responses/gpt-5.6-sol}}
   - {model_name: international.heavy, litellm_params: {model: zai/glm-5.3}}
   - {model_name: international.heavy-kimi, litellm_params: {model: anthropic/k3}}
-  - {model_name: claude-opus, litellm_params: {model: claude-oauth/claude-opus-5-6}}
+  - {model_name: claude-opus, litellm_params: {model: anthropic/claude-opus-5-6}}
   - {model_name: claude-opus-or, litellm_params: {model: openrouter/anthropic/claude-opus-5.6}}
 router_settings:
   fallbacks: [{"international.heavy": ["international.heavy-kimi"]}, {"domestic.heavy": []}]
@@ -3691,7 +3691,7 @@ class TestZaiToolSearchStrip(unittest.TestCase):
 
     def test_non_zai_untouched(self):
         for model in ("openrouter/z-ai/glm-5.3", "chatgpt/responses/gpt-5.6-luna",
-                      "claude-oauth/x", "glm-5.3"):
+                      "openrouter/anthropic/x", "glm-5.3"):
             self.assertIsNone(self._strip(model, copy.deepcopy(self.TOOLS)), model)
 
     def test_no_or_malformed_tools_untouched(self):

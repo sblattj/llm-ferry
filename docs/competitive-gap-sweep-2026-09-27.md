@@ -33,6 +33,8 @@ combines local serving + cloud lanes + subscription OAuth + client onboarding**.
 2. **Metered subscription→pay-per-token degradation** — an exhausted Pro/Max
    session degrades to pay-per-token instead of erroring. Absent in all 14
    teardowns; unclaimed by anyone.
+   (Update: the Claude Pro/Max login was removed in v1.63.0; this now covers
+   the ChatGPT and Copilot plans only.)
 3. **Host-side subscription OAuth** — the gateway owns the OAuth lifecycle;
    litellm/agentgateway forward the *client's* token, CCR only imports existing logins.
 4. **Strict named fallback chains + fleets + local-lanes-excluded-from-chains** —

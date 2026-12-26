@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MAIN = os.path.join(HERE, "ferry-main.zsh")
 USAGE = os.path.join(HERE, "ferry-usage.zsh")
 USAGE_OWNERS = [os.path.join(HERE, m) for m in
-                ("ferry-claude.zsh", "ferry-fleet.zsh", "ferry-auth-claude.zsh",
+                ("ferry-claude.zsh", "ferry-fleet.zsh",
                  "ferry-keys.zsh", "ferry-agents.zsh")] + \
     [os.path.join(HERE, f"ferry-{c}.zsh") for c in
      ("pi", "omp", "gemini", "qwen", "openhands", "interpreter", "goose", "aider",
@@ -156,8 +156,6 @@ class DispatcherHelpGuard(unittest.TestCase):
         self.assertIn("ferry fleet use --clear", proc.stdout)
         proc, _ = self.run_ferry("claude", "--help")
         self.assertIn("Lane map:", proc.stdout)
-        proc, _ = self.run_ferry("auth-claude", "login", "--help")
-        self.assertIn("browser PKCE", proc.stdout)
         proc, _ = self.run_ferry("keys", "--help")
         self.assertIn("ferry keys revoke <name>", proc.stdout)
 

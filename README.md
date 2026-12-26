@@ -112,7 +112,7 @@ Ollama and LM Studio are excellent local runtimes; a raw LiteLLM proxy is a grea
 
 ## Features
 
-- 🧾 **Run on your subscriptions, not just API keys** — ChatGPT- and Claude Pro/Max-subscription lanes log in once over OAuth (`ferry auth-claude login`); each carries metered fallback hops so an exhausted subscription degrades to pay-per-token instead of erroring the client. [[releases]](docs/releases/v1.37.0.md)
+- 🧾 **Run on your ChatGPT plan, not just API keys**: ChatGPT-subscription lanes log in once over OAuth, and lanes can carry metered fallback hops so an exhausted plan degrades to pay-per-token instead of erroring the client. The example Claude lanes use an OpenRouter API key.
 - 🐙 **GitHub Copilot plan as a provider**: `ferry auth-copilot login` (or `import`, to reuse the sign-in VS Code or JetBrains already saved) lets lanes use `github_copilot/<model>`: GPT and Claude models from a Copilot subscription, over both OpenAI chat and Anthropic `/v1/messages`, so Claude Code can run on Copilot through ferry. Ferry keeps the short-lived Copilot token fresh and never starts a sign-in inside the server. [[Guide →]](docs/copilot-provider.md)
 - 🌐 **One endpoint, every device** — OpenAI-compatible (`/v1/chat/completions`, `/v1/models`); Anthropic `/v1/messages` too, so **Claude Code runs on the ferry backend** (`claude-ferry` wrappers). [[The stack →]](#the-stack--eight-lanes-on-one-endpoint)
 - 🧩 **Cline (VS Code) wired too** — `ferry cline` (or a plain bootstrap) points the Cline extension at the ferry endpoint by lane name, writing its file-backed provider config with snapshots first. [[Release →]](docs/releases/v1.40.0.md)
@@ -145,7 +145,6 @@ For cloud mode, set a provider key (never commit it) and start serving:
 
 ```bash
 export OPENROUTER_API_KEY="..."      # or drop it in ~/.config/ferry/secrets.env
-ferry auth-claude login              # optional: Claude Pro/Max subscription lanes (browser OAuth)
 ferry auth-copilot login             # optional: GitHub Copilot subscription lanes (device code)
 ferry up                             # serve the cloud lanes (local GPU lanes stay off); `ferry up -i` = pick from the live model catalog
 ferry share                          # print the one-liner clients run (LAN share server on 8095)
@@ -205,6 +204,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 
 ## Recent releases
 
+- **[v1.63.0: the Claude plan login is gone, Claude lanes go to OpenRouter](docs/releases/v1.63.0.md)**: `ferry auth-claude` is removed because Anthropic keeps that sign-in for Claude Code and its own apps; `claude-opus`, `claude-sonnet` and `claude-haiku` in the example route go to OpenRouter.
 - **[v1.62.1: ferry rebuilt from its sources](docs/releases/v1.62.1.md)**: the generated `ferry` in v1.62.0 missed one comment change; rebuilt, no behavior change.
 - **[v1.62.0: one local model loaded at a time, and hyphenated lane names](docs/releases/v1.62.0.md)**: the memory guard keeps at most one local model loaded whatever the budget (another request unloads the idle one, or gets a 503 while it is busy), and `LOCAL_ORCH_NAME` may hold hyphens, so the built-in model can answer as `local-inkling-mini`.
 - **[v1.61.0: several local models side by side, under one memory guard](docs/releases/v1.61.0.md)**: `LOCAL_EXTRA_MODELS` adds local models next to Inkling, each on its own `local-<name>` lane, and a shared memory guard unloads idle ones (or answers 503) so two never load past the RAM budget; `ferry local-models` lists and wires them.
@@ -225,7 +225,7 @@ Cline CLI shares `~/.cline` with the VS Code extension, so the existing `ferry c
 - **[v1.52.0: every agentic coding CLI](docs/releases/v1.52.0.md)**: `ferry <client>` for 14 more coding CLIs (Pi, Gemini CLI, Aider, Goose, Crush, Copilot CLI, ...), each proven end to end against the real binary; `ferry agents` lists them; bootstrap, reset and cleanup drive the same registry.
 - **[v1.39.0 — per-device keys](docs/releases/v1.39.0.md)** — every client gets its own revocable key at bootstrap, with optional lane, requests-per-minute and monthly token limits; `ferry keys` manages them and the dash shows who spent what.
 - **[v1.38.0 — safe help, clean pipes, named offers](docs/releases/v1.38.0.md)** — `--help` never runs a subcommand, colour only on a terminal, `ferry offer --as NAME` with `.app` signatures intact, and releases cut automatically on tag push.
-- **[v1.37.0 — Claude subscription lanes](docs/releases/v1.37.0.md)** — `ferry auth-claude login` serves `claude-*` traffic from a Claude Pro/Max subscription over OAuth, with metered fallback hops. [Full history →](docs/releases)
+- **[v1.37.0 — Claude subscription lanes](docs/releases/v1.37.0.md)**: a Claude Pro/Max login, removed in v1.63.0. [Full history →](docs/releases)
 
 ## The stack — eight lanes on one endpoint
 
@@ -582,7 +582,6 @@ Everything runs on your own hardware and network. The front door answers only re
 | `forwarder install\|uninstall\|status\|detect` | client | macOS: a launchd job (Apple's `perl`) relays `127.0.0.1` to the host, for tools Local Network privacy blocks from the LAN; `ferry opencode`/`claude` use it when it is up |
 | `autostart install\|uninstall\|status` / `boot` | host | Survive a reboot: a launchd LaunchAgent runs `ferry boot` at login to bring the endpoint, share server and relay back (macOS) |
 | `share` | host | Serve the client bootstrap + ferry transfer routes over the LAN (`8095`) |
-| `auth-claude login\|status\|refresh\|logout` | host | Manage the Claude Pro/Max subscription OAuth credential |
 | `auth-copilot login\|import\|status\|refresh\|models\|logout` | host | GitHub Copilot subscription sign-in for `github_copilot/*` lanes (not `ferry copilot`, which points the Copilot CLI at ferry) |
 | `msg <text>` / `log` / `inbox` | client / host | Send a note or pipe stdin to the host's log; read it back dated and attributed |
 | `fleet ls\|show\|use <name>` | both | List fleets, show resolved selections, set a caller's sticky fleet |

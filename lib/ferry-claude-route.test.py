@@ -237,6 +237,8 @@ class RealFront(unittest.TestCase):
                     self.assertEqual(len(Stub.seen), 1)
                     _, body, headers = Stub.seen[0]
                     self.assertEqual(body["model"], model.split("/", 1)[1])
+                    self.assertEqual(bool(body.get("stream")), stream)
+                    self.assertEqual("data: [DONE]" in text, stream)
                     self.assertEqual(headers["authorization"], "Bearer " + KEY)
                     self.assertNotIn("claude-cli", headers.get("user-agent", ""))
                     for gone in ("x-claude-code-session-id", "anthropic-beta", "x-app"):

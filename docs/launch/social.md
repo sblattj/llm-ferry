@@ -50,7 +50,7 @@ Assets available: `docs/demo.gif`, `docs/images/signal-studio-{desktop,ipad,mobi
 ### Pre-launch (T-minus)
 1. [ ] **Pin the social-preview image** — Repo → Settings → General → Social preview: upload `docs/images/signal-studio-desktop.png` (crop target ~1280×640).
 2. [ ] **Enable GitHub Discussions** (Suggestions + Q&A categories); pin an intro thread so HN/Reddit traffic has a landing spot.
-3. [ ] **Double-check README renders** — verify the demo.gif autoplays on github.com, badge row renders, anchor links resolve (`#the-stack--eight-lanes-on-one-endpoint` etc.), release tag points at v1.37.0.
+3. [ ] **Double-check README renders** — verify the demo.gif autoplays on github.com, badge row renders, anchor links resolve (`#the-stack--eight-lanes-on-one-endpoint` etc.), release tag points at the latest release.
 4. [ ] **Star-your-own-repo note** — don't star/fork from `sblattj` publicly; let stars accrue organically. Sanity-check the repo description + topics (`llm`, `self-hosted`, `mlx`, `ollama`-adjacent, `macos`, `litellm`) for search discovery.
 5. [ ] Dry-run the quickstart on a clean machine/VM; confirm the one `curl | zsh` client onboarding works end-to-end.
 6. [ ] Prep the HN title (no clickbait, name the thing): e.g. "Show HN: Llm-ferry – One Mac as a private AI gateway for your LAN (MLX + cloud keys)".

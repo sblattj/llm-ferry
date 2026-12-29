@@ -21,6 +21,7 @@ Forensic internals moved out of the [README](../README.md) so it stays scannable
 - [Event tap, schema repair & attribution](#event-tap-schema-repair--attribution)
 - [Encrypted drop — crypto detail](#encrypted-drop--crypto-detail)
 - [Reverse expose — how the bytes move](#reverse-expose--how-the-bytes-move)
+- [What `ferry install` leaves out](#what-ferry-install-leaves-out)
 - [Local model known issues](#local-model-known-issues)
 - [Ports](#ports)
 - [Test suite detail](#test-suite-detail)
@@ -714,6 +715,21 @@ one listener per address, skips one that cannot bind, and fails only if none
 bind. The relay state keeps `bind` (the first address, for older readers) and
 `binds` (all of them).
 
+## What `ferry install` leaves out
+
+`litellm[proxy]` pulls in six packages ferry never loads. They are about half the install (109 packages and 224 MB without them, 115 and 435 MB with), so both installers pass `front/litellm-overrides.txt` to uv, which skips them.
+
+| Left out | What needs it | Without it |
+|---|---|---|
+| `polars`, `polars-runtime-32` | the `cloudzero`, `focus`, `mavvrik` and `vantage` billing exports | the export fails |
+| `soundfile`, `numpy` | the length of an uploaded audio file | audio lanes answer, but a cost priced by audio length may not be counted |
+| `granian` | litellm's `--run_granian` server | ferry runs uvicorn, so nothing |
+| `pyroscope-io` | `LITELLM_ENABLE_PYROSCOPE=true` | no profiling |
+
+If your config turns one of these on, `ferry up` writes a `[front]` line to the proxy log with the command that adds the package. Run it again after each `ferry install`, which puts the small set back.
+
+An existing host keeps its full install until you run `ferry install` again.
+
 ## Local model known issues
 
 Since v1.55.0 `local-orch` and `local-sub` share one Inkling-2-Mini server, so the local stack keeps ~16GB of weights resident (peak ~22GB for the Inkling server at ~56 tok/s decode with draft block size 5). The older measurements below were taken on the previous Qwen and Nemotron lanes.
@@ -766,6 +782,8 @@ Each Python suite is also runnable on its own, with its deps: `uv run --no-proje
 "$(uv tool dir)/litellm/bin/python" lib/ferry-chatgpt-compat.test.py
 "$(uv tool dir)/litellm/bin/python" lib/ferry-usage-hook.test.py
 ```
+
+`lib/ferry-install-size.test.py` keeps the install small: it runs both installers with a stand-in `uv`, and asks the real one which packages it would skip. After a litellm bump, run `ferry install` and then the suites that start the real front, to see that nothing new needs a skipped package.
 
 The share and host-reset suites deliberately run the **real** embedded Python — extracted out of the built `ferry` and out of `host-reset.sh` — rather than a reimplementation, so an edit that breaks the shipped behaviour fails in the suite instead of on a laptop.
 

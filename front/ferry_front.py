@@ -4050,31 +4050,34 @@ def _prepare_multiproc_metrics(port: int) -> None:
 _BILLING_CALLBACKS = ("cloudzero", "focus", "mavvrik", "vantage")
 
 
-# Audio models by name, for lanes without `mode: audio_transcription`. The
-# gpt-4o ones are priced by token, so they need no audio length.
-_AUDIO_MODEL = re.compile(r"whisper|transcribe|scribe|voxtral")
+# Audio models by name, for lanes that set no `mode`. The gpt-4o ones are priced
+# by token, so they need no audio length.
+_AUDIO_MODEL = re.compile(r"whisper|(?<![a-z])(tran)?scribe|voxtral-mini-(2602|transcribe)")
 _AUDIO_BY_TOKEN = re.compile(r"gpt-4o[\w-]*-transcribe")
 
 
-def _config_docs(config_path: str) -> list:
-    """The config and the files its `include:` names, as litellm reads them."""
+def _merged_config(config_path: str) -> dict:
+    """The config with its `include:` files merged the way litellm does it:
+    an included list extends the main one, anything else replaces it."""
     import yaml
 
-    docs, names = [], [config_path]
-    for i, name in enumerate(names):
+    def load(path):
         try:
-            with open(name, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8") as handle:
                 doc = yaml.safe_load(handle)
         except (OSError, ValueError, yaml.YAMLError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        docs.append(doc)
-        more = doc.get("include")
-        if i == 0 and isinstance(more, list):
-            names += [os.path.join(os.path.dirname(config_path), n)
-                      for n in more if isinstance(n, str)]
-    return docs
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    config = load(config_path)
+    include = config.pop("include", None)
+    for name in include if isinstance(include, list) else []:
+        for key, value in load(os.path.join(os.path.dirname(config_path), str(name))).items():
+            if isinstance(value, list) and isinstance(config.get(key), list):
+                config[key] = config[key] + value
+            else:
+                config[key] = value
+    return config
 
 
 def missing_package_lines(config_path: str, env=None, have=None) -> list:
@@ -4091,21 +4094,21 @@ def missing_package_lines(config_path: str, env=None, have=None) -> list:
         return value if isinstance(value, dict) else {}
 
     try:
-        callbacks, audio = set(), False
-        profiler = env.get("LITELLM_ENABLE_PYROSCOPE", "")
-        for doc in _config_docs(config_path):
-            for key in ("callbacks", "success_callback", "failure_callback"):
-                value = part(doc, "litellm_settings").get(key)
-                callbacks.update(v for v in (value if isinstance(value, list) else [value])
-                                 if isinstance(v, str))
-            profiler = part(doc, "environment_variables").get("LITELLM_ENABLE_PYROSCOPE", profiler)
-            rows = doc.get("model_list")
-            for row in rows if isinstance(rows, list) else []:
-                model = str(part(row, "litellm_params").get("model"))
-                if not _AUDIO_BY_TOKEN.search(model) and (
-                        part(row, "model_info").get("mode") == "audio_transcription"
-                        or _AUDIO_MODEL.search(model)):
-                    audio = True
+        config, callbacks, audio = _merged_config(config_path), set(), False
+        for key in ("callbacks", "success_callback", "failure_callback"):
+            value = part(config, "litellm_settings").get(key)
+            callbacks.update(v for v in (value if isinstance(value, list) else [value])
+                             if isinstance(v, str))
+        profiler = part(config, "environment_variables").get("LITELLM_ENABLE_PYROSCOPE")
+        if profiler is None or str(profiler).startswith("os.environ/"):
+            profiler = env.get(str(profiler or "")[len("os.environ/"):] or "LITELLM_ENABLE_PYROSCOPE", "")
+        rows = config.get("model_list")
+        for row in rows if isinstance(rows, list) else []:
+            model = str(part(row, "litellm_params").get("model"))
+            mode = part(row, "model_info").get("mode")
+            if not _AUDIO_BY_TOKEN.search(model) and (
+                    mode == "audio_transcription" or (not mode and _AUDIO_MODEL.search(model))):
+                audio = True
         wants = [("polars", "polars>=1.38.1,<2", "the %s billing export will fail" % name)
                  for name in _BILLING_CALLBACKS if name in callbacks]
         if audio:

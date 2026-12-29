@@ -125,6 +125,8 @@ class MissingPackageLines(unittest.TestCase):
                   (audio % ("elevenlabs/scribe_v1", ""), {}, "soundfile", "audio"),
                   ("environment_variables: {LITELLM_ENABLE_PYROSCOPE: 'true'}", {},
                    "pyroscope-io", "Pyroscope"),
+                  ("environment_variables: {LITELLM_ENABLE_PYROSCOPE: os.environ/PROFILE}",
+                   {"PROFILE": "true"}, "pyroscope-io", "Pyroscope"),
                   ("{litellm_settings: {callbacks: [focus]}, model_list: [null, 1]}", {},
                    "polars", "focus"),
                   (audio % ("openai/x", "mode: audio_transcription"), {}, "soundfile", "audio"),
@@ -138,18 +140,23 @@ class MissingPackageLines(unittest.TestCase):
                 self.assertIn("uv pip install --python", got[0])
                 self.assertEqual(self.lines(text, env, have=lambda module: True), [])
 
-    def test_included_files_count_and_token_priced_audio_does_not(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, text in (("main.yaml", "include: [more.yaml, gone.yaml]"),
-                               ("more.yaml", "litellm_settings: {callbacks: [focus]}")):
-                with open(os.path.join(tmp, name), "w") as handle:
-                    handle.write(text)
-            got = front.missing_package_lines(
-                os.path.join(tmp, "main.yaml"), {}, lambda module: False)
-        self.assertEqual(len(got), 1)
-        self.assertIn("focus", got[0])
-        self.assertEqual(self.lines(
-            "model_list: [{model_name: a, litellm_params: {model: openai/gpt-4o-transcribe}}]"), [])
+    def test_no_line_for_lanes_that_need_no_audio_length(self):
+        for lane in ("{model: openai/gpt-4o-transcribe}", "{model: openai/describe-7b}",
+                     "{model: mistral/voxtral-small-latest}, model_info: {mode: chat}"):
+            self.assertEqual(self.lines(
+                "model_list: [{model_name: a, litellm_params: %s}]" % lane), [], lane)
+
+    def test_included_files_merge_as_litellm_merges_them(self):
+        on, off = ("litellm_settings: {callbacks: [%s]}" % n for n in ("focus", "prometheus"))
+        for main, more, count in (("", on, 1), (off, on, 1), (on, off, 0)):
+            with self.subTest(main=main, more=more), tempfile.TemporaryDirectory() as tmp:
+                for name, text in (("main.yaml", main + "\ninclude: [more.yaml, gone.yaml]"),
+                                   ("more.yaml", more)):
+                    with open(os.path.join(tmp, name), "w") as handle:
+                        handle.write(text)
+                got = front.missing_package_lines(
+                    os.path.join(tmp, "main.yaml"), {}, lambda module: False)
+                self.assertEqual(len(got), count, got)
 
     def test_quiet_on_the_example_and_on_a_bad_config(self):
         with open(os.path.join(ROOT, "litellm-route-example.yaml")) as handle:

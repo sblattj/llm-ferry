@@ -101,9 +101,13 @@ cmd_install() {
   #                       `callbacks: ["prometheus"]` in litellm.yaml crashes
   #                       startup. Lets the observ Grafana stack chart per-model
   #                       usage, failures, and fallback events.
-  # The [proxy] extra is what pulls fastapi/uvicorn in the first place.
+  # The [proxy] extra is what pulls fastapi/uvicorn in the first place. It also
+  # pulls six packages ferry never loads, about half the install; the overrides
+  # file leaves them out and says what each one is for.
   echo ">>> Installing 'litellm' via uv..."
-  uv tool install 'litellm[proxy]==1.99.0' --with 'prisma' --with 'prometheus_client' --force
+  local -a trim=()
+  [[ -f "$APP_DIR/front/litellm-overrides.txt" ]] && trim=(--overrides "$APP_DIR/front/litellm-overrides.txt")
+  uv tool install 'litellm[proxy]==1.99.0' --with 'prisma' --with 'prometheus_client' "${trim[@]}" --force
 
   # Download default local models (macOS only — Linux has no local MLX serving)
   # — and only on an explicit opt-in. mlx-vlm itself (a small tool install,

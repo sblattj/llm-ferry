@@ -1,0 +1,17 @@
+# Packages that litellm[proxy] pulls in and ferry never loads. `ferry install`
+# and host-bootstrap.sh pass this file to `uv tool install --overrides`; the
+# marker is never true, so uv leaves each one out (about half the install).
+#
+#   polars, polars-runtime-32   billing exports (cloudzero, focus, mavvrik, vantage)
+#   soundfile, numpy            length of an uploaded audio file
+#   granian                     another web server; ferry runs uvicorn
+#   pyroscope-io                profiler, off unless LITELLM_ENABLE_PYROSCOPE is set
+#
+# front/ferry_front.py says at start when a config turns on one that is missing.
+# After a litellm bump, run lib/ferry-install-size.test.py against the new install.
+polars ; sys_platform == 'never'
+polars-runtime-32 ; sys_platform == 'never'
+numpy ; sys_platform == 'never'
+soundfile ; sys_platform == 'never'
+granian ; sys_platform == 'never'
+pyroscope-io ; sys_platform == 'never'

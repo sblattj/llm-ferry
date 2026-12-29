@@ -4045,6 +4045,47 @@ def _prepare_multiproc_metrics(port: int) -> None:
     os.environ["PROMETHEUS_MULTIPROC_DIR"] = d
 
 
+# litellm features that need a package `ferry install` leaves out (see
+# litellm-overrides.txt): the module, what to install, and what is lost without it.
+_BILLING_CALLBACKS = ("cloudzero", "focus", "mavvrik", "vantage")
+
+
+def missing_package_lines(config_path: str, env=None, have=None) -> list:
+    """One line per turned-on litellm feature whose package is not installed.
+
+    Without this, a billing export fails later with a bare ImportError and an
+    audio lane quietly loses its cost. Never raises: it only informs.
+    """
+    env = os.environ if env is None else env
+    have = have or (lambda module: importlib.util.find_spec(module) is not None)
+    try:
+        import yaml
+
+        with open(config_path, encoding="utf-8") as handle:
+            doc = yaml.safe_load(handle) or {}
+        settings = doc.get("litellm_settings") or {}
+        callbacks = set()
+        for key in ("callbacks", "success_callback", "failure_callback"):
+            value = settings.get(key) or []
+            callbacks.update([value] if isinstance(value, str) else
+                             [v for v in value if isinstance(v, str)])
+        wants = [("polars", "polars>=1.38.1,<2", "the %s billing export will fail" % name)
+                 for name in _BILLING_CALLBACKS if name in callbacks]
+        if any((row.get("model_info") or {}).get("mode") == "audio_transcription"
+               or re.search(r"whisper|transcribe", str((row.get("litellm_params") or {}).get("model")))
+               for row in doc.get("model_list") or []):
+            wants.append(("soundfile", "soundfile>=0.12.1,<1",
+                          "audio lanes answer, but cost priced by audio length is not counted"))
+        if env.get("LITELLM_ENABLE_PYROSCOPE", "").strip().lower() == "true":
+            wants.append(("pyroscope", "pyroscope-io>=0.8.16,<1", "Pyroscope profiling will not run"))
+        return ["[front] %s: ferry leaves out the package it needs. To add it: "
+                "uv pip install --python '%s' '%s' and restart (again after each `ferry install`)"
+                % (lost, sys.executable, spec)
+                for module, spec, lost in wants if not have(module)]
+    except Exception:
+        return []
+
+
 def main(argv: list[str] | None = None) -> int:
     """Serve litellm's proxy with the catalogue filtered.
 
@@ -4076,6 +4117,8 @@ def main(argv: list[str] | None = None) -> int:
     # litellm's ChatGPT provider reads CHATGPT_DEFAULT_INSTRUCTIONS per request
     # inside those workers. Logged so the launch log says which prompt is live.
     print("[front] chatgpt instructions: %s" % apply_chatgpt_instructions())
+    for line in missing_package_lines(args.config):
+        print(line, flush=True)
     if args.workers > 1:
         _prepare_multiproc_metrics(args.port)
 

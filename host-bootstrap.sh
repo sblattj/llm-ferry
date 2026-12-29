@@ -60,9 +60,13 @@ uv tool install "mlx-vlm==$MLX_VLM_VERSION" --with jinja2 --force
 #                       request 500s instead of 401ing. Required since v1.22.0.
 #   prometheus_client — litellm's native /metrics (callbacks: ["prometheus"])
 #                       crashes startup without it.
-# The [proxy] extra is what pulls fastapi/uvicorn in the first place.
+# The [proxy] extra is what pulls fastapi/uvicorn in the first place. It also
+# pulls six packages ferry never loads, about half the install; the overrides
+# file leaves them out and says what each one is for.
 echo ">>> Installing/Updating 'litellm' via uv..."
-uv tool install 'litellm[proxy]==1.99.0' --with 'prisma' --with 'prometheus_client' --force
+trim=()
+[[ -f "${0:A:h}/front/litellm-overrides.txt" ]] && trim=(--overrides "${0:A:h}/front/litellm-overrides.txt")
+uv tool install 'litellm[proxy]==1.99.0' --with 'prisma' --with 'prometheus_client' "${trim[@]}" --force
 
 # 5. Download high-performance default models (using hf tool if available, else huggingface-cli)
 # Note: the LAN "ferry" transfer commands (offer/pull/get/send/receive) need no extra installs —

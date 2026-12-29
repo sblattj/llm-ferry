@@ -733,7 +733,7 @@ An existing host keeps its full install until you run `ferry install` or `host-b
 
 ## Fewer front door workers
 
-The front door runs 4 worker processes. `FERRY_WORKERS=2` in `~/.config/ferry/secrets.env`, then `ferry reload`, about halves its memory. The price is a later first word when many streams run at once.
+The front door runs 4 worker processes. `FERRY_WORKERS=2` in `~/.config/ferry/secrets.env`, then `ferry reload`, about halves its memory. The price is a later first word when many streams run at once, and pauses inside an answer at 32.
 
 Measured with a local stand-in for the provider, 4 rounds of each setting in turns. The wait is what ferry adds before the first word, 95th percentile, median of the rounds:
 
@@ -745,7 +745,7 @@ Measured with a local stand-in for the provider, 4 rounds of each setting in tur
 | First word, 16 streams at once | 33 ms | 81 ms |
 | First word, 32 streams at once | 47 ms | 107 ms |
 
-Every stream finished in both settings, and later words came at about the same pace up to 16 streams (at 32, the slowest 5% came about 5 ms later). 4 stays the default because the wait got longer; 2 suits a host with little memory and few clients.
+Every stream finished in both settings, and later words came at about the same pace up to 16 streams. At 32 streams they also pause: the slowest 1% came about 180 ms late with 2 workers and 8 ms with 4. At 4 streams 2 workers did not wait longer. The Mac was busy with other work during the runs, so read the numbers as a comparison, not as the best ferry can do. 4 stays the default because the wait got longer; 2 suits a host with little memory and few clients.
 
 ## Local model known issues
 

@@ -42,33 +42,46 @@ def installed(python):
 
 
 class Install(unittest.TestCase):
-    def run_with_fake_uv(self, command):
+    def run_with_fake_uv(self, script, *args):
         with tempfile.TemporaryDirectory() as home:
+            # A checkout path with a space: uv splits --overrides on spaces.
+            repo = os.path.join(home, "my code")
+            os.makedirs(os.path.join(repo, "front"))
+            for name in ("ferry", "host-bootstrap.sh", "front/litellm-overrides.txt"):
+                shutil.copy(os.path.join(ROOT, name), os.path.join(repo, name))
             fake, log = os.path.join(home, "bin"), os.path.join(home, "uv.log")
             os.mkdir(fake)
-            for name, body in (("uv", 'printf "%s\\n" "$@" >> "$UV_LOG"; echo END >> "$UV_LOG"'),
+            for name, body in (("uv", 'printf "%s\\n" "$@" >> "$UV_LOG"; echo END >> "$UV_LOG"\n'
+                                'while [ $# -gt 0 ]; do if [ "$1" = --overrides ]; then '
+                                'for f in $2; do cat "$f" >> "$UV_LOG.read" || exit 2; done; fi; shift; done'),
                                ("hf", "exit 1"), ("curl", "exit 1")):
                 path = os.path.join(fake, name)
                 with open(path, "w") as handle:
                     handle.write("#!/bin/sh\n%s\n" % body)
                 os.chmod(path, 0o755)
             run = subprocess.run(
-                command, capture_output=True, text=True, timeout=120, cwd=home,
+                ["zsh", os.path.join(repo, script), *args], capture_output=True, text=True, timeout=120, cwd=home,
                 env={"HOME": home, "UV_LOG": log, "PATH": fake + ":/usr/bin:/bin:/usr/sbin:/sbin"})
             with open(log) as handle:
                 calls = [c.strip().split("\n") for c in handle.read().split("END\n") if c.strip()]
+            read = ""
+            if os.path.exists(log + ".read"):
+                with open(log + ".read") as handle:
+                    read = handle.read()
+        self.assertEqual(run.returncode, 0, run.stdout[-1500:] + run.stderr[-1500:])
         calls = [c for c in calls if any(a.startswith("litellm[proxy]") for a in c)]
         self.assertEqual(len(calls), 1, run.stdout[-1500:] + run.stderr[-1500:])
-        return calls[0]
+        return calls[0], read
 
     def test_both_installers_pass_the_overrides_file(self):
-        for script in (["zsh", os.path.join(ROOT, "ferry"), "install"],
-                       ["zsh", os.path.join(ROOT, "host-bootstrap.sh")]):
-            with self.subTest(script=script[1]):
-                call = self.run_with_fake_uv(script)
+        with open(OVERRIDES) as handle:
+            shipped = handle.read()
+        for script in (("ferry", "install"), ("host-bootstrap.sh",)):
+            with self.subTest(script=script[0]):
+                call, read = self.run_with_fake_uv(*script)
                 self.assertEqual(call[:2], ["tool", "install"])
                 self.assertIn("--overrides", call)
-                self.assertTrue(os.path.samefile(call[call.index("--overrides") + 1], OVERRIDES))
+                self.assertEqual(read, shipped)
                 for kept in ("prisma", "prometheus_client", "--force"):
                     self.assertIn(kept, call)
 
@@ -109,6 +122,11 @@ class MissingPackageLines(unittest.TestCase):
                  for name in ("cloudzero", "focus", "mavvrik", "vantage")]
         cases += [("litellm_settings: {success_callback: focus}", {}, "polars", "focus"),
                   (audio % ("openai/whisper-1", ""), {}, "soundfile", "audio"),
+                  (audio % ("elevenlabs/scribe_v1", ""), {}, "soundfile", "audio"),
+                  ("environment_variables: {LITELLM_ENABLE_PYROSCOPE: 'true'}", {},
+                   "pyroscope-io", "Pyroscope"),
+                  ("{litellm_settings: {callbacks: [focus]}, model_list: [null, 1]}", {},
+                   "polars", "focus"),
                   (audio % ("openai/x", "mode: audio_transcription"), {}, "soundfile", "audio"),
                   ("{}", {"LITELLM_ENABLE_PYROSCOPE": "true"}, "pyroscope-io", "Pyroscope")]
         for text, env, package, feature in cases:
@@ -119,6 +137,19 @@ class MissingPackageLines(unittest.TestCase):
                 self.assertIn("'%s>=" % package, got[0])
                 self.assertIn("uv pip install --python", got[0])
                 self.assertEqual(self.lines(text, env, have=lambda module: True), [])
+
+    def test_included_files_count_and_token_priced_audio_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("main.yaml", "include: [more.yaml, gone.yaml]"),
+                               ("more.yaml", "litellm_settings: {callbacks: [focus]}")):
+                with open(os.path.join(tmp, name), "w") as handle:
+                    handle.write(text)
+            got = front.missing_package_lines(
+                os.path.join(tmp, "main.yaml"), {}, lambda module: False)
+        self.assertEqual(len(got), 1)
+        self.assertIn("focus", got[0])
+        self.assertEqual(self.lines(
+            "model_list: [{model_name: a, litellm_params: {model: openai/gpt-4o-transcribe}}]"), [])
 
     def test_quiet_on_the_example_and_on_a_bad_config(self):
         with open(os.path.join(ROOT, "litellm-route-example.yaml")) as handle:

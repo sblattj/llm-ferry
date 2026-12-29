@@ -4050,6 +4050,33 @@ def _prepare_multiproc_metrics(port: int) -> None:
 _BILLING_CALLBACKS = ("cloudzero", "focus", "mavvrik", "vantage")
 
 
+# Audio models by name, for lanes without `mode: audio_transcription`. The
+# gpt-4o ones are priced by token, so they need no audio length.
+_AUDIO_MODEL = re.compile(r"whisper|transcribe|scribe|voxtral")
+_AUDIO_BY_TOKEN = re.compile(r"gpt-4o[\w-]*-transcribe")
+
+
+def _config_docs(config_path: str) -> list:
+    """The config and the files its `include:` names, as litellm reads them."""
+    import yaml
+
+    docs, names = [], [config_path]
+    for i, name in enumerate(names):
+        try:
+            with open(name, encoding="utf-8") as handle:
+                doc = yaml.safe_load(handle)
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        docs.append(doc)
+        more = doc.get("include")
+        if i == 0 and isinstance(more, list):
+            names += [os.path.join(os.path.dirname(config_path), n)
+                      for n in more if isinstance(n, str)]
+    return docs
+
+
 def missing_package_lines(config_path: str, env=None, have=None) -> list:
     """One line per turned-on litellm feature whose package is not installed.
 
@@ -4058,25 +4085,33 @@ def missing_package_lines(config_path: str, env=None, have=None) -> list:
     """
     env = os.environ if env is None else env
     have = have or (lambda module: importlib.util.find_spec(module) is not None)
-    try:
-        import yaml
 
-        with open(config_path, encoding="utf-8") as handle:
-            doc = yaml.safe_load(handle) or {}
-        settings = doc.get("litellm_settings") or {}
-        callbacks = set()
-        for key in ("callbacks", "success_callback", "failure_callback"):
-            value = settings.get(key) or []
-            callbacks.update([value] if isinstance(value, str) else
-                             [v for v in value if isinstance(v, str)])
+    def part(doc, key):
+        value = doc.get(key) if isinstance(doc, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    try:
+        callbacks, audio = set(), False
+        profiler = env.get("LITELLM_ENABLE_PYROSCOPE", "")
+        for doc in _config_docs(config_path):
+            for key in ("callbacks", "success_callback", "failure_callback"):
+                value = part(doc, "litellm_settings").get(key)
+                callbacks.update(v for v in (value if isinstance(value, list) else [value])
+                                 if isinstance(v, str))
+            profiler = part(doc, "environment_variables").get("LITELLM_ENABLE_PYROSCOPE", profiler)
+            rows = doc.get("model_list")
+            for row in rows if isinstance(rows, list) else []:
+                model = str(part(row, "litellm_params").get("model"))
+                if not _AUDIO_BY_TOKEN.search(model) and (
+                        part(row, "model_info").get("mode") == "audio_transcription"
+                        or _AUDIO_MODEL.search(model)):
+                    audio = True
         wants = [("polars", "polars>=1.38.1,<2", "the %s billing export will fail" % name)
                  for name in _BILLING_CALLBACKS if name in callbacks]
-        if any((row.get("model_info") or {}).get("mode") == "audio_transcription"
-               or re.search(r"whisper|transcribe", str((row.get("litellm_params") or {}).get("model")))
-               for row in doc.get("model_list") or []):
+        if audio:
             wants.append(("soundfile", "soundfile>=0.12.1,<1",
-                          "audio lanes answer, but cost priced by audio length is not counted"))
-        if env.get("LITELLM_ENABLE_PYROSCOPE", "").strip().lower() == "true":
+                          "audio lanes answer, but a cost priced by audio length may not be counted"))
+        if str(profiler).strip().lower() == "true":
             wants.append(("pyroscope", "pyroscope-io>=0.8.16,<1", "Pyroscope profiling will not run"))
         return ["[front] %s: ferry leaves out the package it needs. To add it: "
                 "uv pip install --python '%s' '%s' and restart (again after each `ferry install`)"

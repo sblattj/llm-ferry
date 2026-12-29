@@ -726,9 +726,9 @@ bind. The relay state keeps `bind` (the first address, for older readers) and
 | `granian` | litellm's `--run_granian` server | ferry runs uvicorn, so nothing |
 | `pyroscope-io` | `LITELLM_ENABLE_PYROSCOPE=true` | no profiling |
 
-If your config turns one of these on, `ferry up` writes a `[front]` line to the proxy log with the command that adds the package. Run it again after each `ferry install`, which puts the small set back.
+If your setup uses a billing export, an audio lane or Pyroscope, the front door writes a `[front]` line to the proxy log at start with the command that adds the package. Run that command again after each `ferry install`, which puts the small set back. When ferry runs plain litellm instead of the front door, there is no such line.
 
-An existing host keeps its full install until you run `ferry install` again.
+An existing host keeps its full install until you run `ferry install` or `host-bootstrap.sh` again.
 
 ## Local model known issues
 

@@ -127,6 +127,8 @@ class MissingPackageLines(unittest.TestCase):
                    "pyroscope-io", "Pyroscope"),
                   ("environment_variables: {LITELLM_ENABLE_PYROSCOPE: os.environ/PROFILE}",
                    {"PROFILE": "true"}, "pyroscope-io", "Pyroscope"),
+                  ("environment_variables: {LITELLM_ENABLE_PYROSCOPE: os.environ/UNSET}",
+                   {"LITELLM_ENABLE_PYROSCOPE": "true"}, "pyroscope-io", "Pyroscope"),
                   ("{litellm_settings: {callbacks: [focus]}, model_list: [null, 1]}", {},
                    "polars", "focus"),
                   (audio % ("openai/x", "mode: audio_transcription"), {}, "soundfile", "audio"),

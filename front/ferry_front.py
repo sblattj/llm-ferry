@@ -4099,9 +4099,10 @@ def missing_package_lines(config_path: str, env=None, have=None) -> list:
             value = part(config, "litellm_settings").get(key)
             callbacks.update(v for v in (value if isinstance(value, list) else [value])
                              if isinstance(v, str))
-        profiler = part(config, "environment_variables").get("LITELLM_ENABLE_PYROSCOPE")
-        if profiler is None or str(profiler).startswith("os.environ/"):
-            profiler = env.get(str(profiler or "")[len("os.environ/"):] or "LITELLM_ENABLE_PYROSCOPE", "")
+        inherited = env.get("LITELLM_ENABLE_PYROSCOPE", "")
+        profiler = part(config, "environment_variables").get("LITELLM_ENABLE_PYROSCOPE", inherited)
+        if str(profiler).startswith("os.environ/"):
+            profiler = env.get(str(profiler)[len("os.environ/"):], inherited)
         rows = config.get("model_list")
         for row in rows if isinstance(rows, list) else []:
             model = str(part(row, "litellm_params").get("model"))

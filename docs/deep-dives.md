@@ -22,6 +22,7 @@ Forensic internals moved out of the [README](../README.md) so it stays scannable
 - [Encrypted drop — crypto detail](#encrypted-drop--crypto-detail)
 - [Reverse expose — how the bytes move](#reverse-expose--how-the-bytes-move)
 - [What `ferry install` leaves out](#what-ferry-install-leaves-out)
+- [Fewer front door workers](#fewer-front-door-workers)
 - [Local model known issues](#local-model-known-issues)
 - [Ports](#ports)
 - [Test suite detail](#test-suite-detail)
@@ -729,6 +730,22 @@ bind. The relay state keeps `bind` (the first address, for older readers) and
 If your setup uses a billing export, an audio lane or Pyroscope, the front door writes a `[front]` line to the proxy log at start with the command that adds the package. Run that command again after each `ferry install`, which puts the small set back. When ferry runs plain litellm instead of the front door, there is no such line.
 
 An existing host keeps its full install until you run `ferry install` or `host-bootstrap.sh` again.
+
+## Fewer front door workers
+
+The front door runs 4 worker processes. `FERRY_WORKERS=2` in `~/.config/ferry/secrets.env`, then `ferry reload`, about halves its memory. The price is a later first word when many streams run at once.
+
+Measured with a local stand-in for the provider, 4 rounds of each setting in turns. The wait is what ferry adds before the first word, 95th percentile, median of the rounds:
+
+| | 4 workers | 2 workers |
+|---|---|---|
+| Memory, idle | 1,270 MB | 670 MB |
+| Memory, after 32 streams | 1,520 MB | 820 MB |
+| First word, 8 streams at once | 16 ms | 34 ms |
+| First word, 16 streams at once | 33 ms | 81 ms |
+| First word, 32 streams at once | 47 ms | 107 ms |
+
+Every stream finished in both settings, and later words came at about the same pace up to 16 streams (at 32, the slowest 5% came about 5 ms later). 4 stays the default because the wait got longer; 2 suits a host with little memory and few clients.
 
 ## Local model known issues
 

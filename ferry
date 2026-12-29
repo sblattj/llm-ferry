@@ -1332,7 +1332,9 @@ _ferry_front_python() {
 # Workers: litellm's benchmark guidance is one uvicorn worker per CPU (2 -> 4
 # instances halved median latency, P95 630ms -> 150ms), but a LAN host serving
 # a handful of agentic clients needs only a small pool — default 4, override
-# with FERRY_WORKERS=N (1 for the old single-process shape). ferry_front.py
+# with FERRY_WORKERS=N (1 for the old single-process shape). 2 halves the idle
+# memory but makes the first word wait longer from 8 streams at once: measured
+# in docs/deep-dives.md, "Fewer front door workers". ferry_front.py
 # sets PROMETHEUS_MULTIPROC_DIR when workers > 1 so /metrics still aggregates
 # (litellm 1.97.0 mounts a MultiProcessCollector when the env var is set);
 # without it each worker would answer a scrape with only its own counters and
